@@ -112,6 +112,9 @@ class ReaderSyncService : Service() {
             transfer != null && transfer.total > 0 -> transfer.label + " " + (transfer.fraction * 100).toInt() + "%"
             status != null -> status
             s.connection == BleConnection.CONNECTED -> "Connected to " + s.deviceName.ifBlank { "your reader" }
+            // Parked between sync windows while a book is open: nothing is being
+            // looked for, and saying so would read as a failure.
+            s.readerParkedUntil != null -> "Saving power while you read"
             else -> "Looking for your reader"
         }
     }

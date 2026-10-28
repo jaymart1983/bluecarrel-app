@@ -370,6 +370,17 @@ data class UiState(
     val pairingConfirm: Boolean = false,
     /** `features` from the reader's last `about` document. Empty until read. */
     val readerFeatures: Set<String> = emptySet(),
+    /**
+     * When the reader's next sync window is due (epoch ms), while its radio is
+     * parked. Null when it is not parked, or not known to be.
+     *
+     * The reader parks between windows while a book is open, so a dropped link
+     * there is expected rather than a fault. Screens use this to say "syncs
+     * every N minutes while reading" instead of looking offline.
+     */
+    val readerParkedUntil: Long? = null,
+    /** The reader's sync-window interval while reading, from `about.duty`. 0 if it never parks. */
+    val readerDutyIntervalMs: Long = 0,
     /** The "Link to Calibre book" picker, while open. */
     val linkPicker: LinkPicker? = null,
     val permissionsGranted: Boolean = true,
@@ -509,6 +520,17 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         const val AWAY_RETRY_MS = 5 * 60_000L
 
         /**
+         * A parked reader is reached for this long before its window is due. The
+         * window is 25 s wide and a connect takes a second or two, so a small
+         * lead costs one attempt and buys the whole window.
+         */
+        const val PARK_WAKE_LEAD_MS = 3_000L
+        /** Used when a `parked` notification arrives without `next_ms`: the reader's own default. */
+        const val PARK_FALLBACK_WAIT_MS = 15 * 60_000L
+        /** A ceiling on a reader-supplied wait, so a bad value cannot park the app for a day. */
+        const val PARK_MAX_WAIT_MS = 60 * 60_000L
+
+        /**
          * The OPDS view both the app's own list and the reader's Store browse.
          * Calibre-Web's `/new` is the whole library, newest first, paginated —
          * not a "recently added" subset — so it is a complete view to page.
@@ -643,6 +665,15 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     private var readerAwaySince = 0L
     /** When the watchdog last tried to reach a reader that is away. */
     private var lastAwayAttemptAt = 0L
+    /**
+     * When the reader's next sync window is due (epoch ms), while it is parked.
+     *
+     * Set from the reader's own `parked` notification, so unlike [readerAwaySince]
+     * this is not a guess: there is no point reconnecting before it, and every
+     * attempt in between is a scan the phone pays for and the reader cannot hear.
+     * Zero when the reader is not parked.
+     */
+    private var readerParkedUntil = 0L
     /** Consecutive connect attempts that failed at the Bluetooth link itself. */
     private var linkFailStreak = 0
     /** A firmware send the link cut off; resumed when the reader reconnects. */
@@ -795,7 +826,12 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
         viewModelScope.launch {
             ble.connection.collect { c ->
-                if (c != BleConnection.CONNECTED) dropReaderTransfers() else readerAwaySince = 0L
+                if (c != BleConnection.CONNECTED) {
+                    dropReaderTransfers()
+                } else {
+                    readerAwaySince = 0L
+                    clearReaderParked()
+                }
                 val s = _state.value
                 _state.value = s.copy(
                     connection = c,
@@ -898,6 +934,15 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 if (s.sleeping) {
                     flushHeartbeatPositions()
                     markReaderAway()
+                }
+                // Parked, not gone: the reader is awake and being read, but its
+                // radio is off until the next window. Same flush as sleep -- the
+                // link is about to drop and the last pages should not wait out
+                // the throttle -- but the retry policy is different, because we
+                // know exactly when it comes back.
+                if (s.parked) {
+                    flushHeartbeatPositions()
+                    markReaderParked(s.nextWindowMs)
                 }
 
                 // 2. A full mirror only when the library actually differs.
@@ -2940,6 +2985,15 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         else (0 until arr.length()).mapNotNull { arr.optString(it).ifBlank { null } }.toSet()
         aboutFeatures = features
         if (_state.value.readerFeatures != features) _state.value = _state.value.copy(readerFeatures = features)
+        // How often the reader comes back while a book is open. Kept so the UI can
+        // say what a parked reader is doing rather than reporting it as offline;
+        // zero on firmware that never parks, which is the honest default.
+        val duty = about.optJSONObject("duty")
+        val dutyIntervalMs =
+            if (duty != null && "ble_duty_cycle" in features) duty.optLong("interval_ms", 0L) else 0L
+        if (_state.value.readerDutyIntervalMs != dutyIntervalMs) {
+            _state.value = _state.value.copy(readerDutyIntervalMs = dutyIntervalMs)
+        }
         // Downloads after this one may use bigger frames and fewer acks. Both absent
         // on older firmware, which keeps 160 bytes and an ack per frame.
         ble.setDownloadCapabilities(
@@ -5864,6 +5918,17 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 }
                 BleConnection.IDLE -> {
                     lastStatusReadAt = 0L
+                    // Parked: the reader told us when it comes back, so there is
+                    // nothing to gain before then. The presence scan is what
+                    // catches the window; this is only the backstop for a
+                    // controller that cannot filter advertisements in hardware.
+                    if (readerParkedUntil != 0L) {
+                        if (System.currentTimeMillis() < readerParkedUntil) continue
+                        clearReaderParked()
+                        backoffMs = RECONNECT_MIN_MS
+                        connectReader(silent = true)
+                        continue
+                    }
                     if (readerAwaySince != 0L) {
                         // Asleep or out of reach: an occasional low-power look, and
                         // the presence scan for the moment it comes back.
@@ -5889,8 +5954,10 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     fun onReaderNearby() {
         viewModelScope.launch {
             if (pairingInProgress || pairingStore.load() == null) return@launch
-            // The reader is advertising: back to full-speed reconnects.
+            // The reader is advertising: back to full-speed reconnects. A window
+            // is open by definition, so any park we were waiting out is over.
             readerAwaySince = 0L
+            clearReaderParked()
             // The presence scan reports every advertisement, several a second while the
             // reader waits for a phone. At most one attempt every NEARBY_RETRY_MS, and
             // never beside one already running.
@@ -5906,6 +5973,27 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     /** The link is up; presence results are nothing to act on. */
     fun isReaderConnected(): Boolean = ble.connection.value == BleConnection.CONNECTED
+
+    /**
+     * The reader parked its radio until its next sync window.
+     *
+     * Unlike [markReaderAway] this is a time, not a policy: the reader said when
+     * it will be back. A little early, so the app is trying as the window opens
+     * rather than after it has closed again -- the window is only 25 s wide, and
+     * the presence scan may not fire if the controller cannot filter in hardware.
+     */
+    private fun markReaderParked(nextWindowMs: Long?) {
+        val waitMs = (nextWindowMs ?: PARK_FALLBACK_WAIT_MS).coerceIn(0L, PARK_MAX_WAIT_MS)
+        readerParkedUntil = System.currentTimeMillis() + waitMs - PARK_WAKE_LEAD_MS
+        _state.value = _state.value.copy(readerParkedUntil = readerParkedUntil)
+    }
+
+    /** The reader is reachable again: it advertised, or a link came up. */
+    private fun clearReaderParked() {
+        if (readerParkedUntil == 0L) return
+        readerParkedUntil = 0L
+        _state.value = _state.value.copy(readerParkedUntil = null)
+    }
 
     /** The reader went to sleep or could not be found; see [AWAY_RETRY_MS]. */
     private fun markReaderAway() {

@@ -409,6 +409,20 @@ data class DeviceStatus(
      * known to be accurate rather than merely stale.
      */
     val sleeping: Boolean,
+    /**
+     * The reader's last word before it parks its radio between duty-cycle sync
+     * windows -- the same courtesy as [sleeping], for a reader that is awake and
+     * being read but deliberately not listening.
+     *
+     * Without it a park looks exactly like the reader going out of range, and
+     * the app spends the whole interval reconnecting to a radio that is off.
+     * [nextWindowMs] says how long until it is worth trying again. The reader
+     * disconnects moments after sending this, so the notification can be lost:
+     * treat its absence as "unknown", never as "not parked".
+     */
+    val parked: Boolean = false,
+    /** Milliseconds until the reader's next sync window; set only beside [parked]. */
+    val nextWindowMs: Long? = null,
     /** A book is open on the reader right now ([bookFilename] names it). Older firmware never says. */
     val bookOpen: Boolean = false,
     /** The reader's Settings screen is open and will take a new bond and `pair`. */
@@ -546,6 +560,8 @@ data class DeviceStatus(
                 bookPercent = if (j.has("pct")) j.optDouble("pct", -1.0).toFloat().takeIf { it >= 0f } else null,
                 bookFilename = j.optStringOrNull("book"),
                 sleeping = j.optBoolean("sleeping", false),
+                parked = j.optBoolean("parked", false),
+                nextWindowMs = if (j.has("next_ms")) j.optLong("next_ms") else null,
                 bookOpen = j.optBoolean("open", false),
                 pairingWindow = j.optBoolean("pairing_window", false),
                 readerProof = j.optStringOrNull("reader_proof"),

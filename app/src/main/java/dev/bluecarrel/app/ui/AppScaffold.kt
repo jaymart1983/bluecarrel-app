@@ -615,10 +615,20 @@ private fun ReaderStatusAction(
         else -> MaterialTheme.colorScheme.onSurfaceVariant
     }
 
+    // The reader parks its radio between sync windows while a book is open, so a
+    // dropped link there is the design working, not a fault. Said plainly, and
+    // above the stages, because otherwise the app reads as "cannot reach your
+    // reader" for fourteen minutes out of every fifteen of reading.
+    val parkedUntil = state.readerParkedUntil
+    val parkedMinutes = parkedUntil
+        ?.let { ((it - System.currentTimeMillis()).coerceAtLeast(0L) + 59_999L) / 60_000L }
+        ?.toInt()
+
     val headline = when {
         state.awaitingSaveHostPrompt -> "Confirm on the reader"
         stage == LinkStage.CONNECTED ->
             (state.device?.firmwareName ?: "Reader") + " connected"
+        parkedMinutes != null -> "Saving power while you read"
         stage == LinkStage.SCANNING -> "Looking for the reader…"
         stage == LinkStage.CONNECTING -> "Connecting…"
         stage == LinkStage.BONDING -> "Pairing…"
@@ -634,6 +644,9 @@ private fun ReaderStatusAction(
     val detail = when {
         state.awaitingSaveHostPrompt -> "Confirm on the reader"
         stage == LinkStage.CONNECTED -> ""
+        parkedMinutes != null ->
+            if (parkedMinutes <= 1) "Next sync in under a minute, or when you put the reader down"
+            else "Next sync in $parkedMinutes min, or when you put the reader down"
         stage == LinkStage.BONDING -> state.link.hint ?: ""
         stage == LinkStage.SCANNING || stage == LinkStage.CONNECTING || stage == LinkStage.PAIRING -> ""
         stage == LinkStage.IDLE -> "Wake the reader to connect"
@@ -1285,7 +1298,8 @@ private fun BookItem(
     // still waiting for a reader it has not met since).
     val pending = (awaitingReader || (row.cached && !row.sentFromThisApp)) &&
         !removing && !row.pendingRemoval
-    // Removed here, but the reader has not been told yet -- it was asleep, or
+    // Removed here, but the reader has not been told yet -- it was asleep,
+    // parked between sync windows, or
     // out of range. The offline copy is deliberately still on disk so this row
     // can exist at all; without it the pending deletion would be invisible and
     // the book would look as though it had never been saved.
