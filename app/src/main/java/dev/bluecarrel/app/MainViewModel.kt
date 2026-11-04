@@ -526,7 +526,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
          */
         const val PARK_WAKE_LEAD_MS = 3_000L
         /** Used when a `parked` notification arrives without `next_ms`: the reader's own default. */
-        const val PARK_FALLBACK_WAIT_MS = 15 * 60_000L
+        const val PARK_FALLBACK_WAIT_MS = 5 * 60_000L
         /** A ceiling on a reader-supplied wait, so a bad value cannot park the app for a day. */
         const val PARK_MAX_WAIT_MS = 60 * 60_000L
 
