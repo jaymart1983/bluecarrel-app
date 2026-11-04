@@ -5923,10 +5923,23 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                     // catches the window; this is only the backstop for a
                     // controller that cannot filter advertisements in hardware.
                     if (readerParkedUntil != 0L) {
-                        if (System.currentTimeMillis() < readerParkedUntil) continue
-                        clearReaderParked()
-                        backoffMs = RECONNECT_MIN_MS
-                        connectReader(silent = true)
+                        val now = System.currentTimeMillis()
+                        if (now >= readerParkedUntil) {
+                            clearReaderParked()
+                            backoffMs = RECONNECT_MIN_MS
+                            connectReader(silent = true)
+                            continue
+                        }
+                        // Still parked. One cheap look every AWAY_RETRY_MS even so:
+                        // the reader also opens a window when it is put down, which
+                        // arrives early and unannounced, and a controller that
+                        // cannot filter advertisements in hardware may never report
+                        // it. Doing nothing at all here is what left the app waiting
+                        // out a whole interval with the reader sitting there
+                        // advertising.
+                        if (now - lastAwayAttemptAt < AWAY_RETRY_MS) continue
+                        lastAwayAttemptAt = now
+                        connectReader(silent = true, lowPowerScan = true)
                         continue
                     }
                     if (readerAwaySince != 0L) {
