@@ -142,16 +142,17 @@ class BleClient(private val context: Context) {
         const val L2CAP_ACK_BYTES = 32 * 1024
 
         /**
-         * How far ahead of the reader a channel upload may get before it waits,
-         * which is deliberately NOT how often the reader reports.
-         *
-         * Asking for a report every 32 KB is free; *blocking* every 32 KB is
-         * not. A reader that fell behind would turn each boundary into a round
-         * trip with the socket buffer drained and nothing in flight, which is
-         * exactly the throughput the channel was worth doing for. So the wait
-         * stays on the 256 KB boundary it was on when a book measured 45 KB/s,
-         * and only the reporting got finer.
+         * Unused on the channel since the blocking boundary was removed, and kept
+         * only to record why: a channel upload used to stop every 256 KB and wait
+         * for the reader's byte count. That drained the pipe at every boundary --
+         * the stall a transfer showed after a few seconds at full rate -- and it
+         * waited on `received`, which the reader's notification sheds under load.
+         * Shed once and the upload deadlocked: the app stopped sending until a
+         * byte count arrived, and the reader could only send one if the app sent
+         * more. The channel's own L2CAP credits were doing the flow control the
+         * whole time.
          */
+        @Suppress("unused")
         const val L2CAP_CREDIT_BYTES = 256 * 1024
 
         /**
@@ -1861,10 +1862,12 @@ class BleClient(private val context: Context) {
         // payload and the frame header eats 4 more.
         val chunk = if (useL2cap) l2capChunk else minOf(MAX_CHUNK_BYTES, maxOf(1, mtu - 3 - FRAME_HEADER_BYTES))
         val ackBytes = if (useL2cap) L2CAP_ACK_BYTES else ACK_BYTES
-        // How often the reader *reports* is not how often we must *stop*: over
-        // GATT they are the same number and always were, on the channel they
-        // are not. See [L2CAP_CREDIT_BYTES].
-        val creditBytes = if (useL2cap) L2CAP_CREDIT_BYTES else ACK_BYTES
+        // Over GATT this is the flow control and every boundary is a round trip.
+        // On the channel nothing stops there any more, so the boundary is only
+        // where the reader is checked for having given up -- which wants to be
+        // often, because a reader that stops draining the socket leaves the
+        // write below blocked with no timeout of its own.
+        val creditBytes = if (useL2cap) L2CAP_ACK_BYTES.toLong() else ACK_BYTES.toLong()
         val started = System.currentTimeMillis()
 
         val startPut = JSONObject()
@@ -1956,7 +1959,25 @@ class BleClient(private val context: Context) {
                                 if (sent - lastCredit >= creditBytes) {
                                     lastCredit = sent
                                     val c = System.nanoTime()
-                                    awaitReceived(lastCredit)
+                                    if (out != null) {
+                                        // The channel paces itself: the write above
+                                        // blocks once the reader's L2CAP credits run
+                                        // out, so there is nothing to wait for here.
+                                        // Waiting anyway was the stall. It drained the
+                                        // pipe at every boundary, and worse, it waited
+                                        // on `received` -- a field the reader's
+                                        // notification may shed under load. Shed once
+                                        // and the transfer deadlocked: we stop sending
+                                        // until a byte count arrives, and the next
+                                        // count can only be sent if we send more. All
+                                        // that is wanted at a boundary is to notice
+                                        // the reader giving up.
+                                        _status.value?.let { failIfError(it) }
+                                    } else {
+                                        // Over GATT this IS the flow control: without
+                                        // it the reader's event queue overflows.
+                                        awaitReceived(lastCredit)
+                                    }
                                     val waited = System.nanoTime() - c
                                     creditNs += waited
                                     creditMaxNs = maxOf(creditMaxNs, waited)
