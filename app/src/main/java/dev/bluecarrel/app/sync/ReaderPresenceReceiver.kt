@@ -1,5 +1,6 @@
 package dev.bluecarrel.app.sync
 
+import android.bluetooth.BluetoothAdapter
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
@@ -32,20 +33,23 @@ class ReaderPresenceReceiver : BroadcastReceiver() {
     }
 }
 
-/** Re-arms the reader scan after a reboot or an app update, both of which drop it. */
+/** Re-arms the reader scan after a reboot, app update, or Bluetooth toggle. */
 class ReaderScanRegistrar : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
-        when (intent.action) {
-            Intent.ACTION_BOOT_COMPLETED, Intent.ACTION_MY_PACKAGE_REPLACED -> {
-                // The paired address is in DataStore, which is read off the main thread.
-                val pending = goAsync()
-                CoroutineScope(Dispatchers.IO).launch {
-                    try {
-                        ReaderPresence.register(context)
-                    } finally {
-                        pending.finish()
-                    }
-                }
+        val shouldRegister = when (intent.action) {
+            Intent.ACTION_BOOT_COMPLETED, Intent.ACTION_MY_PACKAGE_REPLACED -> true
+            BluetoothAdapter.ACTION_STATE_CHANGED ->
+                intent.getIntExtra(BluetoothAdapter.EXTRA_STATE, BluetoothAdapter.ERROR) == BluetoothAdapter.STATE_ON
+            else -> false
+        }
+        if (!shouldRegister) return
+        // The paired address is in DataStore, which is read off the main thread.
+        val pending = goAsync()
+        CoroutineScope(Dispatchers.IO).launch {
+            try {
+                ReaderPresence.register(context)
+            } finally {
+                pending.finish()
             }
         }
     }

@@ -108,8 +108,9 @@ class OpdsClient(
         val url = raw.toHttpUrlOrNull()
             ?: error("The download link for \"${book.title}\" is not a usable address: $raw")
 
-        // Written to [target] as it arrives, so any abort deletes the partial file
-        // rather than leave it to be taken for a saved book.
+        // Written to a hidden sibling .part file so partial downloads are never
+        // mistaken for a saved book on the shelf, and atomically renamed on success.
+        val part = File(target.parentFile, ".${target.name}.${System.nanoTime()}.part")
         val fetched = runCatching {
             http.newCall(request(url.toString())).execute().use { resp ->
                 if (!resp.isSuccessful) {
@@ -132,7 +133,7 @@ class OpdsClient(
                 // Copied by hand rather than with copyTo so the caller can see
                 // it happening, and so the byte count can be capped.
                 onProgress?.invoke(0L, total)
-                target.outputStream().use { out ->
+                part.outputStream().use { out ->
                     val buf = ByteArray(64 * 1024)
                     var written = 0L
                     var lastReport = 0L
@@ -156,15 +157,22 @@ class OpdsClient(
             }
         }
         fetched.exceptionOrNull()?.let { e ->
-            target.delete()
+            part.delete()
             throw e
         }
         // A truncated or empty file is worse than none: it would sit on the
         // shelf looking saved, hash to nothing kosync knows, and be pushed to
         // the reader as a broken book.
-        if (target.length() == 0L) {
-            target.delete()
+        if (part.length() == 0L) {
+            part.delete()
             error("The server sent an empty file for \"${book.title}\"")
+        }
+        if (!part.renameTo(target)) {
+            target.delete()
+            if (!part.renameTo(target)) {
+                part.delete()
+                error("Could not save \"${book.title}\"")
+            }
         }
         target
     }

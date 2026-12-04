@@ -3,6 +3,7 @@ package dev.bluecarrel.app.data
 import android.content.Context
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.core.stringSetPreferencesKey
@@ -15,9 +16,9 @@ import java.util.UUID
 private val Context.dataStore by preferencesDataStore("bluecarrel")
 
 /**
- * Network settings only. The reader itself is reached over BLE and has no
- * host or port, and it chooses the upload directory from the transfer `kind`
- * (book -> /Books, bmp -> /Pictures).
+ * Network and reader-display settings. The reader itself is reached over BLE
+ * and has no host or port, and it chooses the upload directory from the
+ * transfer `kind` (book -> /Books, bmp -> /Pictures).
  *
  * One server, one account. Calibre-Web Automated serves the OPDS catalogue
  * and the KOReader sync API from the same origin, and the sync API
@@ -41,6 +42,10 @@ data class Config(
     val autoDownloadFirmware: Boolean = false,
     /** Turn the reader's dark mode on and off when the phone's changes. */
     val matchPhoneDarkMode: Boolean = true,
+    /** In-app reader & app dark theme (persisted). */
+    val readerDarkMode: Boolean = false,
+    /** In-app reader text size in sp (persisted, clamped 12..34). */
+    val readerFontSizeSp: Int = DEFAULT_READER_FONT_SP,
 ) {
     /**
      * The update page in use: [updatesUrl] trimmed, [DEFAULT_UPDATES_URL] when
@@ -70,6 +75,12 @@ data class Config(
 
     val opdsUrl: String get() = "$base/opds"
     val kosyncUrl: String get() = "$base/kosync"
+
+    companion object {
+        const val DEFAULT_READER_FONT_SP = 18
+        const val MIN_READER_FONT_SP = 12
+        const val MAX_READER_FONT_SP = 34
+    }
 }
 
 /** Fallback name for this phone on the reader, when the phone reports none. */
@@ -124,6 +135,8 @@ class SettingsStore(private val context: Context) {
         val updatesUrl = stringPreferencesKey("updates_url")
         val autoDownloadFirmware = booleanPreferencesKey("auto_download_firmware")
         val matchPhoneDarkMode = booleanPreferencesKey("match_phone_dark_mode")
+        val readerDarkMode = booleanPreferencesKey("reader_dark_mode")
+        val readerFontSizeSp = intPreferencesKey("reader_font_size_sp")
 
         // Superseded by the three keys above. Read once so an existing install
         // keeps working, then dropped on the next save.
@@ -142,6 +155,9 @@ class SettingsStore(private val context: Context) {
             updatesUrl = p[K.updatesUrl] ?: d.updatesUrl,
             autoDownloadFirmware = p[K.autoDownloadFirmware] ?: d.autoDownloadFirmware,
             matchPhoneDarkMode = p[K.matchPhoneDarkMode] ?: d.matchPhoneDarkMode,
+            readerDarkMode = p[K.readerDarkMode] ?: d.readerDarkMode,
+            readerFontSizeSp = (p[K.readerFontSizeSp] ?: d.readerFontSizeSp)
+                .coerceIn(Config.MIN_READER_FONT_SP, Config.MAX_READER_FONT_SP),
         )
     }
 
@@ -153,6 +169,9 @@ class SettingsStore(private val context: Context) {
             p[K.updatesUrl] = c.updatesUrl
             p[K.autoDownloadFirmware] = c.autoDownloadFirmware
             p[K.matchPhoneDarkMode] = c.matchPhoneDarkMode
+            p[K.readerDarkMode] = c.readerDarkMode
+            p[K.readerFontSizeSp] = c.readerFontSizeSp
+                .coerceIn(Config.MIN_READER_FONT_SP, Config.MAX_READER_FONT_SP)
             // The old shape can never be authoritative again; leaving it behind
             // would only invite a future reader to resurrect it.
             p.remove(K.legacyOpdsUrl); p.remove(K.legacyOpdsUser); p.remove(K.legacyOpdsPass)

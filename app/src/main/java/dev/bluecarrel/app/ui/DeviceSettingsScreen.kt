@@ -535,7 +535,7 @@ private fun SliderRow(
         Slider(
             value = index.toFloat(),
             onValueChange = { v ->
-                val i = v.toInt().coerceIn(0, stops.lastIndex)
+                val i = kotlin.math.round(v).toInt().coerceIn(0, stops.lastIndex)
                 if (stops[i] != current) onEdit(setting.key, stops[i])
             },
             valueRange = 0f..stops.lastIndex.toFloat(),

@@ -4,7 +4,7 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.*
@@ -206,6 +206,16 @@ fun AppScaffold(vm: MainViewModel) {
                             expanded = overflowOpen,
                             onDismissRequest = { overflowOpen = false },
                         ) {
+                            DropdownMenuItem(
+                                text = {
+                                    Text(if (state.config.readerDarkMode) "Light mode" else "Dark mode")
+                                },
+                                onClick = {
+                                    overflowOpen = false
+                                    vm.setReaderDarkMode(!state.config.readerDarkMode)
+                                },
+                            )
+                            HorizontalDivider()
                             if (!state.hasStoredPairing) {
                                 DropdownMenuItem(
                                     text = { Text("Pair reader") },
@@ -336,9 +346,10 @@ fun AppScaffold(vm: MainViewModel) {
                 }
             } else {
                 LazyColumn(Modifier.fillMaxSize()) {
-                    // Id AND filename: a book on the reader only is keyed by its filename, and
-                    // the shelf can hold one Calibre book under two names.
-                    items(shown, key = { it.book.id + "|" + it.book.filename }) { row ->
+                    itemsIndexed(
+                        items = shown,
+                        key = { idx, row -> "${row.book.id}|${row.book.filename}|$idx" },
+                    ) { _, row ->
                         BookItem(
                             row = row,
                             readingNow = state.readerOpenBook != null && state.readerOpenBook == row.book.filename,
@@ -418,7 +429,7 @@ fun AppScaffold(vm: MainViewModel) {
     }
 
     // Resolved from live state rather than captured at tap time, so the sheet's
-    // offline toggle and KOReader button follow a save or a removal that
+    // offline toggle and reader buttons follow a save or a removal that
     // finishes while it is open. The shelf wins over the Store: it is the copy
     // that knows the book is really here.
     val detailRow = detailOf?.let { name ->
@@ -447,15 +458,21 @@ fun AppScaffold(vm: MainViewModel) {
     }
 
     if (detailRow != null) {
+        val openOnReader = state.readerOpenBook != null && state.readerOpenBook == detailRow.book.filename
         BookDetailSheet(
             row = detailRow,
             busy = detailRow.book.id in state.busyBookIds,
+            readingNow = openOnReader,
             covers = vm.covers,
             creds = state.config.username to state.config.password,
             // A lambda, not a value: this is a PackageManager query and the
             // scaffold recomposes on every byte of transfer progress.
             canOpenInReader = { vm.canOpenInReader(detailRow.book) },
             onDismiss = { detailOf = null },
+            onRead = {
+                detailOf = null
+                vm.openBuiltInReader(detailRow)
+            },
             onCache = { vm.cacheBook(detailRow) },
             onRemove = { vm.removeOffline(detailRow) },
             onOpen = { vm.openInReader(detailRow) },
@@ -468,6 +485,25 @@ fun AppScaffold(vm: MainViewModel) {
         // The book left both lists while the sheet was open (removed offline
         // during a search of something else). Close rather than show nothing.
         LaunchedEffect(detailOf) { detailOf = null }
+    }
+
+    state.readingBook?.let { readingBook ->
+        Surface(Modifier.fillMaxSize()) {
+            BookReaderScreen(
+                book = readingBook,
+                epubFile = vm.fileForBook(readingBook),
+                initialLocal = state.readingLocalPos,
+                syncedProgress = state.readingSyncedProgress,
+                darkMode = state.config.readerDarkMode,
+                fontSizeSp = state.config.readerFontSizeSp,
+                onToggleDarkMode = { vm.setReaderDarkMode(it) },
+                onFontSizeChange = { vm.setReaderFontSize(it) },
+                onProgressChanged = { spine, count, frac, pct, immediate ->
+                    vm.recordAppReaderProgress(readingBook, spine, count, frac, pct, immediate)
+                },
+                onClose = { vm.closeBuiltInReader() },
+            )
+        }
     }
 
     if (showPairing) {
@@ -1233,9 +1269,8 @@ private fun CoverThumb(
     creds: Pair<String, String>,
     desaturated: Boolean = false,
 ) {
-    // produceState keyed on the url: scrolling reuses the composable, and a
-    // stale cover flashing on the wrong row is worse than none at all.
-    val bmp by produceState<Bitmap?>(initialValue = null, url) {
+    // produceState keyed on url + creds so credential changes trigger cover refetches.
+    val bmp by produceState<Bitmap?>(initialValue = null, url, creds) {
         value = url?.let { covers.get(it, creds.first, creds.second) }
     }
     Box(
@@ -1367,10 +1402,9 @@ private fun BookItem(
                         )
                     }
                     row.progress?.let { p ->
-                        val when_ = if (p.timestamp > 0)
-                            SimpleDateFormat("d MMM", Locale.getDefault())
-                                .format(Date(p.timestamp * 1000))
-                        else "—"
+                        val shortFmt = remember { SimpleDateFormat("d MMM", Locale.getDefault()) }
+                        val stamp = p.ageStamp
+                        val when_ = if (stamp > 0) shortFmt.format(Date(stamp * 1000)) else "—"
                         Text(
                             "${p.percentLabel} · $when_",
                             style = MaterialTheme.typography.labelSmall,
@@ -1484,10 +1518,12 @@ private fun OfflineToggle(
 private fun BookDetailSheet(
     row: BookRow,
     busy: Boolean,
+    readingNow: Boolean,
     covers: CoverCache,
     creds: Pair<String, String>,
     canOpenInReader: () -> Boolean,
     onDismiss: () -> Unit,
+    onRead: () -> Unit,
     onCache: () -> Unit,
     onRemove: () -> Unit,
     onOpen: () -> Unit,
@@ -1499,6 +1535,8 @@ private fun BookDetailSheet(
 ) {
     val book = row.book
     var confirmReaderRemove by remember { mutableStateOf(false) }
+    var confirmOfflineRemove by remember { mutableStateOf(false) }
+    val detailDateFmt = remember { SimpleDateFormat("d MMM yyyy", Locale.getDefault()) }
     // A PackageManager query, so it is asked once per book and re-asked only
     // when the book's saved state changes (an unsaved book has no file, hence
     // no intent to resolve, hence no handler).
@@ -1538,16 +1576,25 @@ private fun BookDetailSheet(
                     }
                     row.progress?.let { p ->
                         Spacer(Modifier.height(6.dp))
-                        val when_ = if (p.timestamp > 0)
-                            SimpleDateFormat("d MMM yyyy", Locale.getDefault())
-                                .format(Date(p.timestamp * 1000))
-                        else "—"
+                        val stamp = p.ageStamp
+                        val when_ = if (stamp > 0) detailDateFmt.format(Date(stamp * 1000)) else "—"
                         Text(
                             "${p.percentLabel} read · $when_ · ${p.device}",
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.primary,
                         )
                     }
+                }
+            }
+
+            if (row.cached && !row.onReaderOnly && !busy) {
+                Button(
+                    onClick = onRead,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Icon(Icons.AutoMirrored.Filled.List, null, Modifier.size(18.dp))
+                    Spacer(Modifier.width(8.dp))
+                    Text("Read")
                 }
             }
 
@@ -1568,7 +1615,7 @@ private fun BookDetailSheet(
                     }
                 } else if (row.cached) {
                     OutlinedButton(
-                        onClick = onRemove,
+                        onClick = { if (readingNow) onRemove() else confirmOfflineRemove = true },
                         modifier = Modifier.weight(1f),
                     ) {
                         Icon(Icons.Default.Delete, null, Modifier.size(18.dp))
@@ -1594,24 +1641,15 @@ private fun BookDetailSheet(
                     Text("Remove from reader")
                 }
             }
-            if (!row.onReaderOnly) OutlinedButton(
-                // Two separate reasons to be unavailable, and the label says
-                // which: a book that is not on the phone has nothing to open,
-                // and a phone with no EPUB viewer has nothing to open it with.
-                onClick = onOpen,
-                enabled = row.cached && canOpen,
-                modifier = Modifier.fillMaxWidth(),
-            ) {
-                Icon(Icons.Default.Share, null, Modifier.size(18.dp))
-                Spacer(Modifier.width(8.dp))
-                Text("Open in KOReader")
-            }
-            if (row.cached && !canOpen) {
-                Text(
-                    "Install an EPUB reader app to open this.",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
+            if (!row.onReaderOnly && row.cached && canOpen) {
+                OutlinedButton(
+                    onClick = onOpen,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Icon(Icons.Default.Share, null, Modifier.size(18.dp))
+                    Spacer(Modifier.width(8.dp))
+                    Text("Open in external reader (KOReader)")
+                }
             }
             if (row.cached && row.sentFromThisApp) {
                 Text(
@@ -1638,6 +1676,26 @@ private fun BookDetailSheet(
                 Text(book.description, style = MaterialTheme.typography.bodySmall)
             }
         }
+    }
+
+    if (confirmOfflineRemove) {
+        AlertDialog(
+            onDismissRequest = { confirmOfflineRemove = false },
+            icon = { Icon(Icons.Default.Delete, null) },
+            title = { Text("Remove the offline copy?") },
+            text = {
+                Text(
+                    "Deletes \"${book.title}\" from this phone and the reader.",
+                    style = MaterialTheme.typography.bodySmall,
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = { confirmOfflineRemove = false; onRemove() }) { Text("Remove") }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmOfflineRemove = false }) { Text("Keep") }
+            },
+        )
     }
 
     if (confirmReaderRemove) {
@@ -1749,7 +1807,7 @@ private fun humanSize(bytes: Long): String = when {
  */
 @Composable
 private fun BigCover(url: String?, covers: CoverCache, creds: Pair<String, String>) {
-    val bmp by produceState<Bitmap?>(initialValue = null, url) {
+    val bmp by produceState<Bitmap?>(initialValue = null, url, creds) {
         value = url?.let { covers.get(it, creds.first, creds.second) }
     }
     Box(
@@ -1815,7 +1873,7 @@ private fun SettingsSheet(
     /** Back from Android's "allow installs from this app" screen. */
     onResumeAppInstall: () -> Unit,
 ) {
-    var c by remember { mutableStateOf(config) }
+    var c by remember(section, config) { mutableStateOf(config) }
 
     val context = LocalContext.current
 
@@ -1857,9 +1915,9 @@ private fun SettingsSheet(
                                 }
                             }
                             append(
-                                "\n\nThe reader has no list-files operation over Bluetooth, so " +
-                                    "\"sent\" marks only what this app uploaded — not what is " +
-                                    "actually on the device."
+                                "\n\nYour offline Library mirrors to the paired reader over " +
+                                    "Bluetooth. Reading positions sync forward-only so progress " +
+                                    "is never moved backwards."
                             )
                         },
                         style = MaterialTheme.typography.bodySmall,
@@ -2097,11 +2155,26 @@ private fun SettingsSheet(
             }
 
             // Only the sections that actually hold editable fields get a Save.
-            // A Save button under a read-only diagnostics dump invites the
-            // question of what it is going to save.
+            // Merge only the edited section's fields onto the latest config so
+            // preferences changed elsewhere are never overwritten.
             if (section == SettingsSection.CALIBRE || section == SettingsSection.UPDATES) {
                 Spacer(Modifier.height(4.dp))
-                Button(onClick = { onSave(c) }, enabled = c.urlProblem == null, modifier = Modifier.fillMaxWidth()) {
+                Button(
+                    onClick = {
+                        val merged = when (section) {
+                            SettingsSection.CALIBRE -> config.copy(
+                                serverUrl = c.serverUrl,
+                                username = c.username,
+                                password = c.password,
+                            )
+                            SettingsSection.UPDATES -> config.copy(updatesUrl = c.updatesUrl)
+                            else -> config
+                        }
+                        onSave(merged)
+                    },
+                    enabled = c.urlProblem == null,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
                     Text("Save")
                 }
             }

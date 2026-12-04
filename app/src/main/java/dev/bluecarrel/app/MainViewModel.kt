@@ -17,6 +17,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
@@ -471,6 +472,12 @@ data class UiState(
     val fetchingDiagnostic: String? = null,
     /** The diagnostic file last pulled off the reader, waiting to be saved or sent. */
     val diagnostic: FetchedDiagnostic? = null,
+    /** Book currently open in the built-in phone EPUB reader, or null. */
+    val readingBook: Book? = null,
+    /** Local saved phone-reader position for [readingBook]. */
+    val readingLocalPos: PositionSyncPlanner.LocalAppPosition? = null,
+    /** Latest synced progress (kosync / X4 Pro) for [readingBook] when opened. */
+    val readingSyncedProgress: Progress? = null,
 ) {
     val connected: Boolean get() = connection == BleConnection.CONNECTED
 
@@ -538,6 +545,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         const val FEED_PATH = "/new"
         /** At most one heartbeat-driven kosync write per this interval. */
         const val HEARTBEAT_WRITE_MS = 60_000L
+        /** At most one in-app reader kosync write per this interval while reading. */
+        const val APP_READER_SYNC_MS = 25_000L
         /** A connect refreshes the catalogue (in the background) only when older than this. */
         const val CATALOGUE_STALE_MS = 60 * 60_000L
         /** kosync lookups in flight at once during a position pass. */
@@ -601,6 +610,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     private val replaceOnSend = ReplaceOnSendStore(app)
     private val lastSyncStore = LastSyncStore(app)
     private val darkModeSent = DarkModeSentStore(app)
+    private val readerProgress = ReaderProgressStore(File(app.filesDir, "app-progress"))
     /** Declared with the other stores, above init: init reads the cached app-update check. */
     private val appUpdates = AppUpdateStore(app)
 
@@ -614,8 +624,11 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     /** The check or download in flight, so a second tap does not start a second one. */
     private var appUpdateJob: Job? = null
 
+    /** Serialises resume prompts so concurrent saves never overwrite resumeAnswer. */
+    private val resumePromptLock = Mutex()
     /** Completed by [answerResume]; awaited by the save that raised the prompt. */
     private var resumeAnswer: CompletableDeferred<Boolean>? = null
+    private var lastAppReaderSyncAt = 0L
     private val books = BookStore(app)
     val covers by lazy { CoverCache(http, app.cacheDir) { _state.value.config.base } }
 
@@ -2058,8 +2071,6 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     /** Starts [runKosyncPass] beside the sync, unless one is already running. */
     private fun startKosyncPass(entries: List<JSONObject>, readerKey: String?) {
         lastPositionSyncAt = System.currentTimeMillis()
-        val c = _state.value.config
-        if (c.username.isBlank() || !c.serverConfigured) return
         if (kosyncJob?.isActive == true) return
         val job = viewModelScope.launch { runKosyncPass(entries, readerKey) }
         kosyncJob = job
@@ -2067,61 +2078,40 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     /**
-     * Publishes the reader's reading positions to kosync. Network only: the
-     * reader is never waited on here, and nothing on the reader waits on this.
-     *
-     * ## Where the numbers come from
-     *
-     * The reader's `library` listing already carries, per book: `location` (the
-     * saved position byte for byte), `timestamp` (the UTC epoch that position
-     * was written, from the device's own progress.time sidecar) and `percent`.
-     * Nothing is derived or guessed here; this walks that listing.
-     *
-     * ## The conflict rule, and why it is not the obvious one
-     *
-     * The obvious rule -- write if the reader's save is newer than the row's
-     * timestamp -- is WRONG against CWA. `kosync.py:665` stamps every row with
-     * `datetime.now(timezone.utc)` on receipt and throws away whatever the
-     * client sent, so a bulk import lands hundreds of rows stamped "now" that
-     * are really years old. Compared against those, a fresh reader save looks
-     * older and would be suppressed on every book.
-     *
-     * So age comes from `set_at` inside the progress payload, which both this
-     * app and any other well-behaved writer set for exactly this reason, and
-     * falls back to the receive time only when the payload has none. See
-     * [Progress.ageStamp].
-     *
-     * ## What it will not do
-     *
-     * It never moves a position BACKWARDS. A newer save that is earlier in the
-     * book is not published: the timestamp rule answers "who wrote last", which
-     * is the wrong question when a sync jams and a stale position arrives late.
-     * See the forward-only check below.
-     *
-     * It never writes a position the device could not timestamp. An unstamped
-     * save means the reader's clock was unset, and a position of unknown age
-     * cannot be shown to be newer than anything -- writing it would be a
-     * last-writer-wins overwrite dressed up as a decision.
+     * Reconciles reading positions across the X4 Pro, the phone's built-in
+     * reader, and kosync using [PositionSyncPlanner] (strictly forward-only in
+     * every direction; the reader prompts the user on open before jumping ahead).
      */
     private suspend fun runKosyncPass(entries: List<JSONObject>, readerKey: String?) {
         val c = _state.value.config
-        val kosync = KosyncClient(http, c.kosyncUrl, c.username, c.password)
+        val canKosync = c.username.isNotBlank() && c.serverConfigured
+        val kosync = if (canKosync) KosyncClient(http, c.kosyncUrl, c.username, c.password) else null
         val deviceId = readerKey ?: "x4pro"
         val deviceName = _state.value.deviceName.ifBlank { "X4 Pro" }
+        val phoneName = phoneDisplayName(getApplication())
         // Read once for the whole pass rather than per book: a DataStore round trip.
         val freshStarts = startFresh.load(readerKey)
-        val cachedShelf = withContext(Dispatchers.IO) { books.cachedBooks() }.associateBy { it.filename }
+        val (cachedShelf, localAppByName) = withContext(Dispatchers.IO) {
+            val shelf = books.cachedBooks().associateBy { it.filename }
+            val appProg = shelf.keys.mapNotNull { name ->
+                readerProgress.load(name)?.let { name to it }
+            }.toMap()
+            shelf to appProg
+        }
         val startedAt = System.currentTimeMillis()
+        val nowSec = startedAt / 1000
 
         class Candidate(
             val filename: String,
             val local: Book,
-            val hash: String,
-            val location: String,
+            val hash: String?,
+            val location: String?,
             val savedAt: Long,
             val percent: Float,
+            val localApp: PositionSyncPlanner.LocalAppPosition?,
         ) {
-            val memo: String get() = "$savedAt|$percent|$location"
+            val memo: String
+                get() = "$savedAt|$percent|${location.orEmpty()}|${localApp?.setAt ?: 0L}|${localApp?.percent ?: 0f}"
         }
 
         var skippedNoClock = 0
@@ -2131,44 +2121,32 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         val candidates = mutableListOf<Candidate>()
         for (entry in entries) {
             val filename = entry.optString("filename").ifBlank { null } ?: continue
-            val location = entry.optString("location").ifBlank { null } ?: continue
-            // Omitted rather than zeroed by the device when unknown -- see
-            // BookLibraryIndex::writeEntry. Absent means the clock was unset.
+            val location = entry.optString("location").ifBlank { null }
             val savedAt = entry.optLong("timestamp", 0L)
-            if (savedAt < Progress.PLAUSIBLE_EPOCH) {
-                skippedNoClock++
-                continue
-            }
-            // Side-loaded books keep their progress to themselves.
-            //
-            // `fromApp` is the reader's own answer, from whether the phone's
-            // metadata sidecar sits beside the book -- not a guess from what
-            // this phone happens to be holding today. A book copied on over USB
-            // has no Calibre original behind it, so there is nothing on the
-            // server for its position to belong to.
-            //
-            // Older firmware omits the field. Absent is treated as "from the
-            // app", because that was the only way a book could arrive before
-            // USB Drive existed.
             if (!entry.optBoolean("fromApp", true)) {
                 sideLoaded++
                 continue
             }
-            // The kosync key is the partial-MD5 of the FILE, so the bytes have
-            // to be here too. `fromApp` says a Calibre original exists; it does
-            // not say this phone still has the copy.
             val local = cachedShelf[filename]
             if (local == null) {
                 missingFile++
                 continue
             }
-            val hash = heartbeatHash(local)
-            if (hash == null) {
+            val localApp = localAppByName[filename]
+            if (!canKosync && localApp == null) continue
+            val hash = if (canKosync) heartbeatHash(local) else null
+            if (canKosync && hash == null && localApp == null) {
                 missingFile++
                 continue
             }
             val candidate = Candidate(
-                filename, local, hash, location, savedAt, entry.optDouble("percent", 0.0).toFloat(),
+                filename = filename,
+                local = local,
+                hash = hash,
+                location = location,
+                savedAt = savedAt,
+                percent = entry.optDouble("percent", 0.0).toFloat(),
+                localApp = localApp,
             )
             val settled = kosyncSettled["$readerKey/$filename"]
             if (settled != null && settled.first == candidate.memo && startedAt - settled.second < KOSYNC_RECHECK_MS) {
@@ -2180,12 +2158,17 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
         // Every lookup at once, PREFETCH_PARALLEL in flight: two round trips per
         // book through Cloudflare, one after another, was most of a sync.
-        val remotes: Map<String, Progress?> = if (candidates.isEmpty()) emptyMap() else {
+        val remotes: Map<String, Progress?> = if (kosync == null || candidates.isEmpty()) emptyMap() else {
             traced<Map<String, Progress?>>("kosync lookups", note = { "${candidates.size} books, $unchanged unchanged" }) {
                 coroutineScope {
                     candidates.chunked(PREFETCH_PARALLEL).flatMap { chunk ->
                         chunk.map { cand ->
-                            async { cand.filename to kosync.progressFor(cand.local.progressKey, cand.hash, deviceName, deviceId) }
+                            async {
+                                val h = cand.hash
+                                cand.filename to if (h != null) {
+                                    kosync.progressFor(cand.local.progressKey, h, deviceName, deviceId)
+                                } else null
+                            }
                         }.awaitAll()
                     }.toMap()
                 }
@@ -2194,95 +2177,72 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
         var skippedOlder = 0
         var skippedNotAhead = 0
-        val puts = mutableListOf<Candidate>()
+        val puts = mutableListOf<Pair<Candidate, PositionSyncPlanner.ServerPush>>()
         val pulls = mutableMapOf<String, JSONObject>()
         val settledNow = mutableListOf<Candidate>()
         for (cand in candidates) {
             val filename = cand.filename
-            val savedAt = cand.savedAt
-            val percent = cand.percent
             val remote = remotes[filename]
-            if (remote != null && remote.ageStamp >= savedAt) {
-                skippedOlder++
-                settledNow += cand
-                continue
-            }
+            val decision = PositionSyncPlanner.plan(
+                device = PositionSyncPlanner.DevicePosition(
+                    filename = filename,
+                    location = cand.location,
+                    savedAt = cand.savedAt,
+                    percent = cand.percent,
+                ),
+                remote = remote,
+                localApp = cand.localApp,
+                isStartFresh = filename in freshStarts,
+                nowEpochSec = nowSec,
+            )
 
-            // FORWARD ONLY. Never publish a position earlier than the one on the
-            // server, even when this device's save is genuinely newer.
-            //
-            // The timestamp rule alone decides who wrote last, not who is
-            // further on, and "last" is the wrong question when a sync jams: a
-            // stale position that arrives late is still newer by the clock and
-            // would drag every other client back to it.
-            //
-            // The reverse direction, decided with the same two facts. The reader
-            // gets a position only when the server's is NEWER and NOT BEHIND.
-            // No `location` is sent: another reading system's position encoding
-            // indexes a file this reader will never hold. The spine fields are the
-            // part that means anything here, and the reader ignores them unless its
-            // own spine count matches `spine_n`.
-            //
-            // A book the user chose to restart is not pushed back to its old
-            // position. The instruction is spent as soon as the reader has a
-            // position of its own.
-            if (filename in freshStarts) {
-                if (percent > 0f) startFresh.forget(readerKey, filename)
-            } else if (remote != null && remote.ageStamp > savedAt) {
-                val payload = remote.payloadJson()
-                val spine = payload?.optInt("spine", -1) ?: -1
-                val spineN = payload?.optInt("spine_n", 0) ?: 0
-                val remotePct = remote.percentage
-                if (remotePct + 0.00005f >= percent) {
-                    pulls[filename] = JSONObject().apply {
-                        put("filename", filename)
-                        put("timestamp", remote.ageStamp)
-                        // Sent with the position, not left to the device: the
-                        // reader's library screen reads its percentage out of the
-                        // sidecar written here.
-                        put("pct", remotePct.coerceIn(0f, 1f).toDouble())
-                        if (spine >= 0 && spineN > 0) {
-                            put("spine", spine)
-                            put("spine_frac", payload?.optDouble("spine_frac", 0.0) ?: 0.0)
-                            put("spine_n", spineN)
-                        }
+            if (decision.forgetStartFresh) {
+                startFresh.forget(readerKey, filename)
+            }
+            if (decision.skippedNoClock) skippedNoClock++
+            if (decision.skippedOlder) skippedOlder++
+            if (decision.skippedNotAhead) skippedNotAhead++
+
+            decision.pushToDevice?.let { push ->
+                pulls[filename] = JSONObject().apply {
+                    put("filename", push.filename)
+                    put("timestamp", push.timestamp)
+                    put("pct", push.percent.coerceIn(0f, 1f).toDouble())
+                    if (push.spine != null && push.spineCount != null && push.spineCount > 0) {
+                        put("spine", push.spine)
+                        put("spine_frac", (push.spineFrac ?: 0f).coerceIn(0f, 1f).toDouble())
+                        put("spine_n", push.spineCount)
                     }
                 }
             }
 
-            // Compared at STORAGE precision, and blocking only a strictly lower
-            // value. `percent` is the device's own figure, rounded to four
-            // decimals; `remote.percentage` has been through CWA's 0-100
-            // conversion and back, so raw floats would let noise decide.
-            // Strictly-lower, because reaching here already means this device's
-            // save is NEWER: rewriting an equal percentage with a corrected
-            // timestamp is how a stale row gets repaired.
-            val mine = Math.round(percent * 10_000f) / 10_000f
-            val theirs = Math.round(remote?.percentage?.times(10_000f) ?: 0f) / 10_000f
-            if (remote != null && mine < theirs) {
-                skippedNotAhead++
+            if (decision.pushToServer != null && kosync != null && cand.hash != null) {
+                puts += cand to decision.pushToServer
+            } else {
                 settledNow += cand
-                continue
             }
-            puts += cand
         }
 
         var written = 0
-        if (puts.isNotEmpty()) {
+        if (kosync != null && puts.isNotEmpty()) {
             val landed = traced<List<Candidate>>("kosync puts", note = { "${it.size} of ${puts.size} written" }) {
                 coroutineScope {
                     puts.chunked(PREFETCH_PARALLEL).flatMap { chunk ->
-                        chunk.map { cand ->
+                        chunk.map { (cand, push) ->
                             async {
                                 cand.takeIf {
                                     kosync.putProgressFor(
                                         stableKey = cand.local.progressKey,
                                         contentHash = cand.hash,
-                                        position = cand.location,
-                                        percentage = cand.percent,
-                                        setAt = cand.savedAt,
-                                        deviceName = deviceName,
+                                        position = push.location,
+                                        percentage = push.percent,
+                                        setAt = push.setAt,
+                                        deviceName = if (push.source == "app") phoneName else deviceName,
                                         deviceId = deviceId,
+                                        source = push.source,
+                                        spine = push.spine,
+                                        spineFrac = push.spineFrac,
+                                        spineCount = push.spineCount,
                                     )
                                 }
                             }
@@ -2298,14 +2258,14 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         lastPositionSyncAt = System.currentTimeMillis()
         traceNote(
             "kosync",
-            "written $written, current $skippedOlder, not ahead $skippedNotAhead, unchanged $unchanged, " +
-                "unstamped $skippedNoClock, not on phone $missingFile, side-loaded $sideLoaded",
+            "written $written, pushed ${pulls.size}, current $skippedOlder, not ahead $skippedNotAhead, " +
+                "unchanged $unchanged, unstamped $skippedNoClock, not on phone $missingFile, side-loaded $sideLoaded",
         )
 
         // ---------------------------------------------------------------- pull
         //
-        // What the SERVER knows and the reader does not goes to the reader in the
-        // next positions step, which this asks for.
+        // Forward-only positions for the reader go out in the next positions step
+        // (and the reader prompts the user on open before jumping forward).
         if (pulls.isNotEmpty() && _state.value.connected && _state.value.authorized) {
             serverPositionsForReader.putAll(pulls)
             requestSync(positions = true)
@@ -2565,7 +2525,12 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         val kosync = KosyncClient(http, c.kosyncUrl, c.username, c.password)
         val known = _state.value.library.associate { it.book.filename to it.progress }
 
-        val saved = withContext(Dispatchers.IO) { books.cachedBooks() }
+        val (saved, cachedAtByName, localAppByName) = withContext(Dispatchers.IO) {
+            val list = books.cachedBooks()
+            val times = list.associate { it.filename to books.cachedAt(it) }
+            val appProg = list.mapNotNull { b -> readerProgress.load(b.filename)?.let { b.filename to it } }.toMap()
+            Triple(list, times, appProg)
+        }
         // filename -> the server's position, for each book that could be hashed.
         // PREFETCH_PARALLEL lookups at a time, not one book after another.
         val fetched: Map<String, Progress?> = if (!canSync || saved.isEmpty()) emptyMap() else {
@@ -2596,9 +2561,28 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             if (name in shelfNames) null else readerOnlyRow(e, name, name in owed, known[name])
         }.distinctBy { it.book.filename }
         val rows = (saved.map { book ->
+            val remote = if (fetched.containsKey(book.filename)) fetched[book.filename] else known[book.filename]
+            val localApp = localAppByName[book.filename]?.takeIf { it.percent > 0f }
+            val mergedProgress = when {
+                remote == null && localApp == null -> null
+                remote == null -> Progress(
+                    document = book.filename,
+                    percentage = localApp!!.percent,
+                    device = APP_HOST_NAME,
+                    timestamp = localApp.setAt,
+                )
+                localApp == null -> remote
+                localApp.percent > remote.percentage -> Progress(
+                    document = book.filename,
+                    percentage = localApp.percent,
+                    device = APP_HOST_NAME,
+                    timestamp = localApp.setAt,
+                )
+                else -> remote
+            }
             BookRow(
                 book = book,
-                progress = if (fetched.containsKey(book.filename)) fetched[book.filename] else known[book.filename],
+                progress = mergedProgress,
                 sentFromThisApp = book.filename in sent,
                 cached = true,
                 pendingRemoval = book.filename in owed,
@@ -2610,8 +2594,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 val p = row.progress?.percentage ?: 0f
                 p > 0f && p < 0.99f
             }.thenByDescending { row ->
-                row.progress?.takeIf { it.percentage > 0f }?.timestamp ?: 0L
-            }.thenByDescending { row -> books.cachedAt(row.book) }
+                row.progress?.takeIf { it.percentage > 0f }?.ageStamp ?: 0L
+            }.thenByDescending { row -> cachedAtByName[row.book.filename] ?: 0L }
         )
         _state.value = _state.value.copy(library = rows)
     }
@@ -3775,9 +3759,10 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         }.getOrNull()
 
         val uuid = calibreUuidOrNull(book.progressKey)?.takeIf { readerHasFeature(BOOK_UUID) }
+        val safeId = CatalogContainer.sanitizeId(book.id, fallback = book.filename)
         val item = CatalogContainer.Item(
             calibreUuid = uuid.orEmpty(),
-            id = book.id,
+            id = safeId,
             title = book.title,
             author = book.author,
             description = book.description,
@@ -3792,7 +3777,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             tags = book.tags,
         )
         // req 0: this is not an answer to anything the reader asked for.
-        val blob = CatalogContainer.detail(0, book.id, item, 1024)
+        val blob = CatalogContainer.detail(0, safeId, item, 1024)
         runCatching {
             traced<BleClient.UploadResult>("book_meta", bytes = { it.bytes }) {
                 ble.uploadBytes(data = blob, kind = "book_meta")
@@ -3918,25 +3903,28 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 val hash = withContext(Dispatchers.IO) {
                     KoreaderHash.fromContent(books.fileFor(row.book))
                 }
-                if (hash != null) {
-                    KosyncClient(http, c.kosyncUrl, c.username, c.password)
-                        .progressFor(row.book.progressKey, hash, kosyncDeviceName(), kosyncDeviceId())
-                } else null
+                KosyncClient(http, c.kosyncUrl, c.username, c.password)
+                    .progressFor(row.book.progressKey, hash, kosyncDeviceName(), kosyncDeviceId())
             }.getOrNull()
 
             if (c.username.isNotBlank() && saved != null && saved.percentage > 0f) {
-                val answer = CompletableDeferred<Boolean>()
-                resumeAnswer = answer
-                _state.value = _state.value.copy(
-                    resumePrompt = ResumePrompt(
-                        title = row.book.title,
-                        filename = row.book.filename,
-                        percentLabel = saved.percentLabel,
-                    ),
-                )
+                val accepted = resumePromptLock.withLock {
+                    val answer = CompletableDeferred<Boolean>()
+                    resumeAnswer = answer
+                    _state.update {
+                        it.copy(
+                            resumePrompt = ResumePrompt(
+                                title = row.book.title,
+                                filename = row.book.filename,
+                                percentLabel = saved.percentLabel,
+                            ),
+                        )
+                    }
+                    answer.await()
+                }
                 // Recorded BEFORE the mirror below sends the book, so the send can
                 // carry the position (sendToDevice) and the first open lands on it.
-                if (answer.await()) recordOwedResume(row.book, saved)
+                if (accepted) recordOwedResume(row.book, saved)
             } else {
                 // No question asked means no standing instruction to restart.
                 startFresh.forget(deviceKey(), row.book.filename)
@@ -4033,6 +4021,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             pendingRemovals.add(deviceKey(), row.book.filename)
             markBusy(id, false)
             loadLibrary(withProgress = false).join()
+            // Clear removingBookIds now that row.pendingRemoval owns the queued UI state.
+            markRemoving(id, false)
             _state.value = _state.value.copy(
                 message = "\"${row.book.title}\" will be removed from the reader on the next sync",
             )
@@ -4043,7 +4033,10 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         // The reader has ALREADY confirmed. deleteBook() returns on the reader's
         // own "saved" status notification, so by this line the book is gone from
         // the card and the answer is not in doubt. Everything below is local.
-        val gone = withContext(Dispatchers.IO) { books.delete(row.book) }
+        val gone = withContext(Dispatchers.IO) {
+            readerProgress.delete(row.book.filename)
+            books.delete(row.book)
+        }
         sentBooks.forget(deviceKey(), row.book.filename)
         pendingRemovals.forget(deviceKey(), row.book.filename)
 
@@ -4091,6 +4084,146 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
      * never assumed from a package name — see [BookStore.canOpenInReader].
      */
     fun canOpenInReader(book: Book): Boolean = books.canOpenInReader(book)
+
+    // -------------------------------------------------------- built-in reader
+
+    fun setReaderDarkMode(dark: Boolean) = viewModelScope.launch {
+        val next = _state.value.config.copy(readerDarkMode = dark)
+        settings.save(next)
+        _state.update { it.copy(config = next) }
+    }
+
+    fun setReaderFontSize(sp: Int) = viewModelScope.launch {
+        val clamped = sp.coerceIn(Config.MIN_READER_FONT_SP, Config.MAX_READER_FONT_SP)
+        val next = _state.value.config.copy(readerFontSizeSp = clamped)
+        settings.save(next)
+        _state.update { it.copy(config = next) }
+    }
+
+    fun fileForBook(book: Book): File = books.fileFor(book)
+
+    fun openBuiltInReader(row: BookRow) = viewModelScope.launch {
+        val book = row.book
+        val file = books.fileFor(book)
+        val exists = withContext(Dispatchers.IO) { file.exists() && file.length() > 0L }
+        if (!exists) {
+            _state.update { it.copy(message = "Save \"${book.title}\" offline first") }
+            return@launch
+        }
+        val local = withContext(Dispatchers.IO) { readerProgress.load(book.filename) }
+        _state.update {
+            it.copy(
+                readingBook = book,
+                readingLocalPos = local,
+                readingSyncedProgress = row.progress,
+            )
+        }
+        // Fetch the freshest kosync position in the background so the reader can
+        // prompt to jump forward if the X4 Pro or another client is ahead.
+        val c = _state.value.config
+        if (c.username.isNotBlank() && c.serverConfigured) {
+            val fresh = runCatching {
+                val hash = heartbeatHash(book) ?: return@runCatching null
+                KosyncClient(http, c.kosyncUrl, c.username, c.password)
+                    .progressFor(book.progressKey, hash, kosyncDeviceName(), kosyncDeviceId())
+            }.getOrNull()
+            if (fresh != null) {
+                _state.update { s ->
+                    if (s.readingBook?.filename == book.filename) {
+                        val best = listOfNotNull(s.readingSyncedProgress, fresh)
+                            .maxWithOrNull(compareBy<Progress>({ it.percentage }, { it.ageStamp }))
+                        s.copy(readingSyncedProgress = best)
+                    } else s
+                }
+            }
+        }
+    }
+
+    fun closeBuiltInReader() {
+        _state.update {
+            it.copy(readingBook = null, readingLocalPos = null, readingSyncedProgress = null)
+        }
+        loadLibrary(withProgress = false)
+        if (_state.value.connected && _state.value.authorized) {
+            requestSync(positions = true)
+        }
+    }
+
+    /**
+     * Records the phone reader's live position locally and publishes it
+     * forward-only to kosync (throttled while scrolling, immediate on close/jump).
+     */
+    fun recordAppReaderProgress(
+        book: Book,
+        spine: Int,
+        spineCount: Int,
+        spineFrac: Float,
+        overallPercent: Float,
+        immediate: Boolean,
+    ) {
+        val nowSec = System.currentTimeMillis() / 1000
+        val clampedPct = overallPercent.coerceIn(0f, 1f)
+        val clampedFrac = spineFrac.coerceIn(0f, 1f)
+        val pos = PositionSyncPlanner.LocalAppPosition(
+            spine = spine.coerceAtLeast(0),
+            spineCount = spineCount.coerceAtLeast(0),
+            spineFrac = clampedFrac,
+            percent = clampedPct,
+            setAt = nowSec,
+        )
+        viewModelScope.launch {
+            withContext(Dispatchers.IO) { readerProgress.save(book.filename, pos) }
+            // Update shelf progress immediately if ahead of what's displayed.
+            _state.update { s ->
+                val updatedLib = s.library.map { row ->
+                    if (row.book.filename != book.filename) row
+                    else if ((row.progress?.percentage ?: 0f) >= clampedPct) row
+                    else row.copy(
+                        progress = Progress(
+                            document = book.filename,
+                            percentage = clampedPct,
+                            device = APP_HOST_NAME,
+                            timestamp = nowSec,
+                        )
+                    )
+                }
+                s.copy(
+                    library = updatedLib,
+                    readingLocalPos = if (s.readingBook?.filename == book.filename) pos else s.readingLocalPos,
+                )
+            }
+
+            val c = _state.value.config
+            if (c.username.isBlank() || !c.serverConfigured) return@launch
+            val nowMs = System.currentTimeMillis()
+            if (!immediate && nowMs - lastAppReaderSyncAt < APP_READER_SYNC_MS) return@launch
+            lastAppReaderSyncAt = nowMs
+
+            runCatching {
+                val hash = heartbeatHash(book) ?: return@runCatching
+                val kosync = KosyncClient(http, c.kosyncUrl, c.username, c.password)
+                val deviceId = kosyncDeviceId()
+                val phoneName = phoneDisplayName(getApplication())
+                val remote = kosync.progressFor(book.progressKey, hash, phoneName, deviceId)
+                val mineBp = PositionSyncPlanner.quantize(clampedPct)
+                val remoteBp = remote?.let { PositionSyncPlanner.quantize(it.percentage) } ?: 0
+                if (remote != null && mineBp <= remoteBp) return@runCatching
+                kosync.putProgressFor(
+                    stableKey = book.progressKey,
+                    contentHash = hash,
+                    position = "",
+                    percentage = clampedPct,
+                    setAt = nowSec,
+                    deviceName = phoneName,
+                    deviceId = deviceId,
+                    source = "app",
+                    spine = spine.takeIf { it >= 0 && spineCount > 0 },
+                    spineFrac = clampedFrac,
+                    spineCount = spineCount.takeIf { it > 0 },
+                )
+            }
+        }
+    }
 
     // --------------------------------------------------------------- upload
 

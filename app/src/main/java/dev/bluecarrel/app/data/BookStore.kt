@@ -52,11 +52,20 @@ class BookStore(private val context: Context) {
 
     fun isCached(book: Book): Boolean = fileFor(book).let { it.exists() && it.length() > 0 }
 
-    fun cachedNames(): Set<String> = dir.listFiles()?.map { it.name }?.toSet().orEmpty()
+    fun cachedNames(): Set<String> =
+        dir.listFiles()?.filter { it.isFile && !it.name.startsWith(".") }?.map { it.name }?.toSet().orEmpty()
 
     /** Records what we know about a book we have just saved offline. */
     fun remember(book: Book) {
-        runCatching { metaFor(book.filename).writeText(toJson(book).toString()) }
+        runCatching {
+            val target = metaFor(book.filename)
+            val tmp = File(metaDir, ".${book.filename}.${System.nanoTime()}.tmp")
+            tmp.writeText(toJson(book).toString())
+            if (!tmp.renameTo(target)) {
+                target.delete()
+                if (!tmp.renameTo(target)) tmp.delete()
+            }
+        }
     }
 
     /**
@@ -72,7 +81,7 @@ class BookStore(private val context: Context) {
      */
     fun cachedBooks(): List<Book> =
         (dir.listFiles() ?: emptyArray())
-            .filter { it.isFile && it.length() > 0 }
+            .filter { it.isFile && !it.name.startsWith(".") && it.length() > 0 }
             .map { f ->
                 val book = readMeta(f.name) ?: bookFromFilename(f.name)
                 book.copy(sizeBytes = f.length())

@@ -49,7 +49,13 @@ class CoverCache(
 
     private val deviceThumbs = DeviceThumbCache(cacheDir)
 
-    private fun keyOf(url: String) = url.hashCode().toString().replace("-", "n")
+    private fun keyOf(url: String): String {
+        val digest = java.security.MessageDigest.getInstance("SHA-256")
+            .digest(url.toByteArray(Charsets.UTF_8))
+        return buildString(24) {
+            for (i in 0 until 12) append("%02x".format(digest[i]))
+        }
+    }
 
     suspend fun get(url: String, user: String, pass: String): Bitmap? =
         withContext(Dispatchers.IO) {
@@ -73,7 +79,14 @@ class CoverCache(
                 }
             }.getOrNull() ?: return@withContext null
 
-            runCatching { onDisk.writeBytes(bytes) }
+            runCatching {
+                val tmp = File(dir, ".$key.${System.nanoTime()}.tmp")
+                tmp.writeBytes(bytes)
+                if (!tmp.renameTo(onDisk)) {
+                    onDisk.delete()
+                    if (!tmp.renameTo(onDisk)) tmp.delete()
+                }
+            }
             decode(bytes)?.also { memory.put(key, it) }?.alsoAsDeviceThumb(key)
         }
 

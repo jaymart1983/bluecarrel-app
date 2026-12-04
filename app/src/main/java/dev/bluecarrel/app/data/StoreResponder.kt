@@ -174,8 +174,10 @@ class StoreResponder(
             // and the reader's request 1 would be ignored on every future session.
             answered.clear()
             servingReq = 0
+            lastSeenReq = pending.req
+        } else {
+            lastSeenReq = maxOf(lastSeenReq, pending.req)
         }
-        lastSeenReq = maxOf(lastSeenReq, pending.req)
 
         if (pending.req == servingReq) return          // a re-notify of what we are on
         if (pending.req in answered) return            // a re-notify of what we answered
@@ -209,6 +211,11 @@ class StoreResponder(
                 else -> decline(request, "unsupported request")
             }
             remember(request.req)
+        } catch (t: TimeoutCancellationException) {
+            // TimeoutCancellationException extends CancellationException: handle
+            // it first so the reader receives catalog_error instead of stalling.
+            remember(request.req)
+            decline(request, reasonFor(t))
         } catch (c: CancellationException) {
             // Superseded or the link dropped. Not answered, not remembered:
             // the reader has already moved to a newer request.

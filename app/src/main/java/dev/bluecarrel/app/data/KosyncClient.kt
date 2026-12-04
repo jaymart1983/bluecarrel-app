@@ -122,12 +122,21 @@ class KosyncClient(
         setAt: Long,
         deviceName: String,
         deviceId: String,
+        source: String = "reader",
+        spine: Int? = null,
+        spineFrac: Float? = null,
+        spineCount: Int? = null,
     ): Boolean {
         val payload = JSONObject().apply {
-            put("src", "reader")
+            put("src", source)
             put("pos", position)
             put("set_at", setAt)
-            put("pct", percentage.toDouble())
+            put("pct", percentage.coerceIn(0f, 1f).toDouble())
+            if (spine != null && spineCount != null && spine >= 0 && spineCount > 0) {
+                put("spine", spine)
+                put("spine_frac", (spineFrac ?: 0f).coerceIn(0f, 1f).toDouble())
+                put("spine_n", spineCount)
+            }
         }.toString()
         // Never send something the validator will reject: a 400 loses the write
         // entirely, whereas the bare position still records where the reader is.
@@ -179,10 +188,16 @@ class KosyncClient(
         setAt: Long,
         deviceName: String,
         deviceId: String,
+        source: String = "reader",
+        spine: Int? = null,
+        spineFrac: Float? = null,
+        spineCount: Int? = null,
     ): Boolean {
         var any = false
         for (key in listOfNotNull(stableKey, contentHash).distinct()) {
-            if (putProgress(key, position, percentage, setAt, deviceName, deviceId)) any = true
+            if (putProgress(key, position, percentage, setAt, deviceName, deviceId, source, spine, spineFrac, spineCount)) {
+                any = true
+            }
         }
         return any
     }
