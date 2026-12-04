@@ -112,6 +112,36 @@ When publishing a build, bump both `versionCode` and `versionName` in
 `app/build.gradle.kts`; Android only offers an APK as an update when
 `versionCode` increases.
 
+### Automatic releases (GitHub Actions)
+
+`.github/workflows/release.yml` runs the unit tests on every push to
+`security-v2` or `main` and automatically builds, signs, verifies and publishes
+a GitHub Release (`v<versionName>-test`, `bluecarrel-<versionName>-test.apk`,
+`SHA256SUMS` and `SHA-256: …` release notes) whenever `versionName` in
+`app/build.gradle.kts` does not yet have a release. Pushing a `v<version>` tag
+publishes a full release; **Actions → Release Bluecarrel Android app → Run
+workflow** publishes the current `versionName` on demand.
+
+The workflow refuses to publish an unsigned or debug-signed APK. Add these four
+repository secrets under **Settings → Secrets and variables → Actions** using
+the same keystore that signed the build already on your phone:
+
+- `ANDROID_KEYSTORE_BASE64` — base64-encoded keystore file
+  (`base64 -w 0 keystore/x4sync.jks` on Linux, or
+  `base64 -i keystore/x4sync.jks | tr -d '\n'` on macOS)
+- `ANDROID_KEYSTORE_PASSWORD` — keystore password (`storePassword`)
+- `ANDROID_KEY_ALIAS` — signing key alias (`keyAlias`, e.g. `bluecarrel`)
+- `ANDROID_KEY_PASSWORD` — key password (`keyPassword`)
+
+With the GitHub CLI (`gh`) on the machine that holds your keystore:
+
+```bash
+base64 -w 0 keystore/x4sync.jks | gh secret set ANDROID_KEYSTORE_BASE64 -R jaymart1983/bluecarrel-app
+gh secret set ANDROID_KEYSTORE_PASSWORD -R jaymart1983/bluecarrel-app
+gh secret set ANDROID_KEY_ALIAS -R jaymart1983/bluecarrel-app
+gh secret set ANDROID_KEY_PASSWORD -R jaymart1983/bluecarrel-app
+```
+
 ## How position sync matches books
 
 kosync keys progress on KOReader's partial-MD5 document hash of the file
