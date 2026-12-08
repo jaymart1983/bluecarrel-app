@@ -76,11 +76,18 @@ import dev.bluecarrel.app.data.DEFAULT_UPDATES_PAGE
 import dev.bluecarrel.app.data.DEFAULT_UPDATES_URL
 import dev.bluecarrel.app.data.HTTPS_REQUIRED
 import dev.bluecarrel.app.data.HttpGuard
+import dev.bluecarrel.app.usb.UsbFlashPhase
+import dev.bluecarrel.app.usb.UsbFlashProgress
+import android.content.BroadcastReceiver
+import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.graphics.Bitmap
+import android.hardware.usb.UsbManager
 import android.provider.Settings
 import android.net.Uri
 import android.provider.OpenableColumns
+import androidx.core.content.ContextCompat
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.text.KeyboardActions
@@ -381,7 +388,7 @@ fun AppScaffold(vm: MainViewModel) {
             section = sec,
             config = state.config,
             state = state,
-            onDismiss = { settingsSection = null },
+            onDismiss = { if (state.usbFlashProgress == null) settingsSection = null },
             onSave = { vm.saveConfig(it); settingsSection = null },
             onForgetPairing = { vm.forgetPairing() },
             onPair = { settingsSection = null; showPairing = true },
@@ -395,6 +402,9 @@ fun AppScaffold(vm: MainViewModel) {
             onRefreshReaderPower = { vm.refreshReaderPower() },
             onCheckFirmware = { vm.checkFirmware() },
             onInstallFirmware = { vm.installLatestFirmware(); settingsSection = null },
+            onRefreshUsbReaders = { vm.refreshUsbReaders() },
+            onFlashLatestUsb = { vm.flashLatestFirmwareOverUsb() },
+            onFlashLocalUsb = { uri, name -> vm.flashLocalFirmwareOverUsb(uri, name) },
             // The sheet stays open: the download's progress, the version and the
             // Install button are all in this panel, and the installer Android
             // raises over it is dismissable back to here.
@@ -1868,6 +1878,9 @@ private fun SettingsSheet(
     onRefreshReaderPower: () -> Unit,
     onCheckFirmware: () -> Unit,
     onInstallFirmware: () -> Unit,
+    onRefreshUsbReaders: () -> Unit,
+    onFlashLatestUsb: () -> Unit,
+    onFlashLocalUsb: (Uri, String) -> Unit,
     onCheckAppUpdate: () -> Unit,
     onInstallApp: () -> Unit,
     /** Back from Android's "allow installs from this app" screen. */
@@ -2018,7 +2031,33 @@ private fun SettingsSheet(
                 }
 
                 SettingsSection.FIRMWARE -> {
-                    LaunchedEffect(Unit) { onCheckFirmware() }
+                    LaunchedEffect(Unit) {
+                        onCheckFirmware()
+                        onRefreshUsbReaders()
+                    }
+                    DisposableEffect(Unit) {
+                        val appCtx = context.applicationContext
+                        val rx = object : BroadcastReceiver() {
+                            override fun onReceive(ctx: Context?, intent: Intent?) {
+                                onRefreshUsbReaders()
+                            }
+                        }
+                        val filter = IntentFilter().apply {
+                            addAction(UsbManager.ACTION_USB_DEVICE_ATTACHED)
+                            addAction(UsbManager.ACTION_USB_DEVICE_DETACHED)
+                        }
+                        ContextCompat.registerReceiver(appCtx, rx, filter, ContextCompat.RECEIVER_EXPORTED)
+                        onDispose { runCatching { appCtx.unregisterReceiver(rx) } }
+                    }
+
+                    var confirmUsbLatest by remember { mutableStateOf(false) }
+                    var confirmUsbLocal by remember { mutableStateOf<Pair<Uri, String>?>(null) }
+                    val usbBinPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+                        if (uri != null) {
+                            confirmUsbLocal = uri to usbDisplayNameOf(context, uri)
+                        }
+                    }
+
                     val linked = state.connected && state.authorized
                     val latest = state.latestFirmware
                     val running = state.readerFirmware
@@ -2054,9 +2093,10 @@ private fun SettingsSheet(
                     // progress does not block it: the send waits for the sync, and
                     // installLatestFirmware() re-checks the reader's build before sending.
                     val newer = latest != null && (running == null || running < latest.version)
+                    val usbBusy = state.usbFlashProgress != null
                     Button(
                         onClick = onInstallFirmware,
-                        enabled = linked && newer && !upToDate && !state.readerUpdateStaged && progress == null,
+                        enabled = linked && newer && !upToDate && !state.readerUpdateStaged && progress == null && !usbBusy,
                         modifier = Modifier.fillMaxWidth(),
                     ) {
                         Text(
@@ -2075,6 +2115,132 @@ private fun SettingsSheet(
                         "The reader asks to install now or when it sleeps.",
                         style = MaterialTheme.typography.bodySmall,
                     )
+
+                    HorizontalDivider(Modifier.padding(vertical = 6.dp))
+
+                    Text("Install over USB-C", style = MaterialTheme.typography.titleMedium)
+                    val usbDevice = state.usbReaders.firstOrNull()
+                    Text(
+                        if (usbDevice != null) {
+                            "USB detected: ${usbDevice.label}"
+                        } else {
+                            "First-time install or recovery from this phone. Wake the X4 Pro and " +
+                                "connect it with a USB-C data cable."
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = if (usbDevice != null) MaterialTheme.colorScheme.primary
+                        else MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+
+                    state.usbFlashProgress?.let { up ->
+                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Text(
+                                buildString {
+                                    append(up.detail)
+                                    if (up.phase == UsbFlashPhase.DOWNLOADING || up.phase == UsbFlashPhase.FLASHING) {
+                                        append(" · ").append(up.percent).append('%')
+                                        if (up.kbps > 0) append(" · ").append(transferRate(up.kbps))
+                                    }
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                            )
+                            if (up.phase == UsbFlashPhase.DOWNLOADING || up.phase == UsbFlashPhase.FLASHING) {
+                                LinearProgressIndicator(
+                                    progress = { (up.percent / 100f).coerceIn(0f, 1f) },
+                                    modifier = Modifier.fillMaxWidth(),
+                                )
+                            } else {
+                                LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                            }
+                            Text(
+                                "Keep the USB-C cable connected until flashing finishes.",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    }
+
+                    state.usbFlashStatus?.let { status ->
+                        Text(
+                            status,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = if (state.usbFlashError) MaterialTheme.colorScheme.error
+                            else MaterialTheme.colorScheme.primary,
+                        )
+                    }
+
+                    Button(
+                        onClick = { confirmUsbLatest = true },
+                        enabled = !usbBusy && config.effectiveUpdatesUrl.isNotBlank(),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text(
+                            when {
+                                usbBusy -> "Flashing over USB-C\u2026"
+                                latest != null -> "Flash ${latest.version} over USB-C"
+                                else -> "Flash latest over USB-C"
+                            }
+                        )
+                    }
+                    OutlinedButton(
+                        onClick = { usbBinPicker.launch(arrayOf("*/*")) },
+                        enabled = !usbBusy,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) { Text("Flash a .bin file over USB-C\u2026") }
+                    TextButton(
+                        onClick = onRefreshUsbReaders,
+                        enabled = !usbBusy,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) { Text("Refresh USB device") }
+
+                    if (confirmUsbLatest) {
+                        AlertDialog(
+                            onDismissRequest = { confirmUsbLatest = false },
+                            title = { Text("Flash X4 Pro over USB-C?") },
+                            text = {
+                                Text(
+                                    "This downloads the full ESP32-S3 image" +
+                                        (latest?.let { " (${it.version})" } ?: "") +
+                                        " and writes it directly to the connected X4 Pro over USB-C.\n\n" +
+                                        "First-time install replaces the stock firmware. If you want a " +
+                                        "16 MB stock backup first, run esptool.py read_flash on a computer.\n\n" +
+                                        "Keep the USB-C cable plugged in until the reader reboots."
+                                )
+                            },
+                            confirmButton = {
+                                TextButton(onClick = {
+                                    confirmUsbLatest = false
+                                    onFlashLatestUsb()
+                                }) { Text("Flash now") }
+                            },
+                            dismissButton = {
+                                TextButton(onClick = { confirmUsbLatest = false }) { Text("Cancel") }
+                            },
+                        )
+                    }
+
+                    confirmUsbLocal?.let { (uri, name) ->
+                        AlertDialog(
+                            onDismissRequest = { confirmUsbLocal = null },
+                            title = { Text("Flash $name over USB-C?") },
+                            text = {
+                                Text(
+                                    "Bluecarrel checks that this is a valid ESP32-S3 full or app image " +
+                                        "before erasing flash, then verifies the write with MD5.\n\n" +
+                                        "Keep the USB-C cable plugged in until the reader reboots."
+                                )
+                            },
+                            confirmButton = {
+                                TextButton(onClick = {
+                                    confirmUsbLocal = null
+                                    onFlashLocalUsb(uri, name)
+                                }) { Text("Flash now") }
+                            },
+                            dismissButton = {
+                                TextButton(onClick = { confirmUsbLocal = null }) { Text("Cancel") }
+                            },
+                        )
+                    }
                 }
 
                 SettingsSection.DIAGNOSTICS -> {
@@ -2327,3 +2493,16 @@ private val DownloadGlyph: ImageVector by lazy {
         }
     }.build()
 }
+
+private fun usbDisplayNameOf(context: Context, uri: Uri): String {
+    runCatching {
+        context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cur ->
+            if (cur.moveToFirst()) {
+                val idx = cur.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                if (idx >= 0) cur.getString(idx)?.takeIf { it.isNotBlank() }?.let { return it }
+            }
+        }
+    }
+    return uri.lastPathSegment?.substringAfterLast('/')?.takeIf { it.isNotBlank() } ?: "firmware.bin"
+}
+

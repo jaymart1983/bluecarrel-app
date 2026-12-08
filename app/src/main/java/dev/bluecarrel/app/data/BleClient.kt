@@ -100,8 +100,6 @@ data class DiscoveredReader(
  *    the link is bonded and encrypted (LE Secure Connections, passkey entry),
  *    and on top of it a mutual HMAC-SHA256 keyed with the 32 RAW secret bytes.
  *    The session is authorised only after the reader's `reader_proof` verifies.
- *
- * NONE of this has been tested against real hardware.
  */
 class BleClient(private val context: Context) {
 

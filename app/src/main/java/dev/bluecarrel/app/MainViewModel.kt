@@ -12,6 +12,7 @@ import dev.bluecarrel.app.sync.ReaderPresence
 import dev.bluecarrel.app.sync.ReaderSyncService
 import androidx.lifecycle.viewModelScope
 import dev.bluecarrel.app.data.*
+import dev.bluecarrel.app.usb.*
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -411,6 +412,14 @@ data class UiState(
     val firmwareProgress: FirmwareProgress? = null,
     /** A firmware check is running; the Firmware screen waits on it before offering Install. */
     val firmwareChecking: Boolean = false,
+    /** Connected USB-C CDC devices (Espressif first), for USB-C flashing. */
+    val usbReaders: List<UsbReaderInfo> = emptyList(),
+    /** Active USB-C ESP32-S3 flashing operation, or null when idle. */
+    val usbFlashProgress: UsbFlashProgress? = null,
+    /** Outcome note of the most recent USB-C flash attempt. */
+    val usbFlashStatus: String? = null,
+    /** True when [usbFlashStatus] describes a failure. */
+    val usbFlashError: Boolean = false,
 
     /**
      * The newest published build of THIS APP, as the last check saw it. Restored
@@ -5376,6 +5385,182 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             if (!r.isSuccessful) error("HTTP ${r.code}")
             FirmwareManifest.parse(HttpGuard.string(r, HttpGuard.MANIFEST_MAX, "firmware.json"))
         }
+
+    /** Refreshes the list of USB-C CDC candidate readers attached to the phone. */
+    fun refreshUsbReaders() {
+        val found = runCatching { AndroidUsbCdcTransport.findCandidateReaders(getApplication()) }
+            .getOrDefault(emptyList())
+        _state.update { it.copy(usbReaders = found) }
+    }
+
+    /**
+     * Downloads the latest `-full.bin` release image from the update page, verifies its
+     * SHA-256 against `SHA256SUMS` and its ESP32-S3 headers, and flashes it over USB-C.
+     */
+    fun flashLatestFirmwareOverUsb() = viewModelScope.launch {
+        if (_state.value.usbFlashProgress != null) return@launch
+        val base = _state.value.config.effectiveUpdatesUrl.trimEnd('/')
+        if (base.isBlank()) {
+            setUsbFlashError("Set an https:// update page in Settings")
+            return@launch
+        }
+        _state.update {
+            it.copy(
+                usbFlashProgress = UsbFlashProgress(UsbFlashPhase.DOWNLOADING, "Checking release manifest…"),
+                usbFlashStatus = null,
+                usbFlashError = false,
+            )
+        }
+        val prepared = runCatching {
+            withContext(Dispatchers.IO) {
+                val manifest = fetchManifest(base)
+                val sumsText = http.newCall(okhttp3.Request.Builder().url("$base/SHA256SUMS").build()).execute().use { r ->
+                    if (!r.isSuccessful) error("Could not read SHA256SUMS (HTTP ${r.code})")
+                    HttpGuard.string(r, HttpGuard.SUMS_MAX, "SHA256SUMS")
+                }
+                val (fullFile, expectedSha) = EspImageValidator.findFullImageInSums(sumsText, manifest.version)
+                    ?: error("Release ${manifest.version} has no -full.bin entry in SHA256SUMS")
+                val fullUrl = "$base/$fullFile"
+                val bytes = downloadVerifiedBytes(fullUrl, expectedSha, "Bluecarrel ${manifest.version} (full)")
+                val validated = EspImageValidator.validate(bytes)
+                validated to "Bluecarrel ${manifest.version}"
+            }
+        }
+        val (validated, label) = prepared.getOrElse { e ->
+            setUsbFlashError("Download failed: ${e.message ?: "unknown error"}")
+            return@launch
+        }
+        flashValidatedBytesOverUsb(validated, label)
+    }
+
+    /**
+     * Reads a user-picked `.bin` file (full image or app-only image), validates its
+     * ESP32-S3 headers, and flashes it over USB-C.
+     */
+    fun flashLocalFirmwareOverUsb(uri: Uri, displayName: String) = viewModelScope.launch {
+        if (_state.value.usbFlashProgress != null) return@launch
+        _state.update {
+            it.copy(
+                usbFlashProgress = UsbFlashProgress(UsbFlashPhase.CONNECTING, "Validating $displayName…"),
+                usbFlashStatus = null,
+                usbFlashError = false,
+            )
+        }
+        val validated = runCatching {
+            withContext(Dispatchers.IO) {
+                val bytes = getApplication<Application>().contentResolver.openInputStream(uri)?.use { input ->
+                    HttpGuard.CappedInputStream(
+                        input,
+                        EspImageValidator.MAX_FULL_IMAGE_BYTES.toLong(),
+                        displayName,
+                    ).readBytes()
+                } ?: error("Could not open $displayName")
+                EspImageValidator.validate(bytes)
+            }
+        }.getOrElse { e ->
+            setUsbFlashError("Invalid image: ${e.message ?: "unknown error"}")
+            return@launch
+        }
+        flashValidatedBytesOverUsb(validated, displayName)
+    }
+
+    private fun downloadVerifiedBytes(url: String, expectedSha256: String, label: String): ByteArray {
+        http.newCall(okhttp3.Request.Builder().url(url).build()).execute().use { r ->
+            if (!r.isSuccessful) error("HTTP ${r.code} downloading $label")
+            HttpGuard.checkDeclared(r, EspImageValidator.MAX_FULL_IMAGE_BYTES.toLong(), label)
+            val body = r.body ?: error("Empty download body")
+            val total = body.contentLength()
+            val out = java.io.ByteArrayOutputStream(if (total > 0) total.toInt() else 5 * 1024 * 1024)
+            val digest = java.security.MessageDigest.getInstance("SHA-256")
+            val buf = ByteArray(64 * 1024)
+            var readTotal = 0L
+            var lastShown = 0L
+            val startedAt = System.currentTimeMillis()
+            HttpGuard.CappedInputStream(
+                body.byteStream(),
+                EspImageValidator.MAX_FULL_IMAGE_BYTES.toLong(),
+                label,
+            ).use { input ->
+                while (true) {
+                    val n = input.read(buf)
+                    if (n <= 0) break
+                    out.write(buf, 0, n)
+                    digest.update(buf, 0, n)
+                    readTotal += n
+                    if (readTotal - lastShown >= 64 * 1024L || (total > 0 && readTotal == total)) {
+                        lastShown = readTotal
+                        val pct = if (total > 0) ((readTotal * 100L) / total).toInt().coerceIn(0, 100) else 0
+                        val elapsed = System.currentTimeMillis() - startedAt
+                        val kbps = if (elapsed > 100) ((readTotal * 1000L) / elapsed / 1024L).toInt() else 0
+                        _state.update {
+                            it.copy(
+                                usbFlashProgress = UsbFlashProgress(
+                                    phase = UsbFlashPhase.DOWNLOADING,
+                                    detail = "Downloading $label…",
+                                    percent = pct,
+                                    kbps = kbps,
+                                )
+                            )
+                        }
+                    }
+                }
+            }
+            val actualSha = digest.digest().joinToString("") { "%02x".format(it) }
+            if (!actualSha.equals(expectedSha256, ignoreCase = true)) {
+                error("SHA-256 mismatch for $label")
+            }
+            return out.toByteArray()
+        }
+    }
+
+    private suspend fun flashValidatedBytesOverUsb(validated: ValidatedEspImage, label: String) {
+        val outcome = runCatching {
+            val transport = AndroidUsbCdcTransport.openForFlashing(getApplication()) { p ->
+                _state.update { it.copy(usbFlashProgress = p) }
+            }
+            withContext(Dispatchers.IO) {
+                transport.use { t ->
+                    val protocol = Esp32S3SlipProtocol(t)
+                    protocol.connectAndPrepare { p ->
+                        _state.update { it.copy(usbFlashProgress = p) }
+                    }
+                    protocol.flashAndReboot(validated.segments) { p ->
+                        _state.update { it.copy(usbFlashProgress = p) }
+                    }
+                }
+            }
+        }
+        refreshUsbReaders()
+        outcome.fold(
+            onSuccess = {
+                val kindLabel = if (validated.kind == EspImageKind.FULL_IMAGE) "full image" else "app image"
+                val done = "Flashed $label ($kindLabel) and verified via MD5. " +
+                    "The reader is rebooting — pair from Settings once it wakes."
+                _state.update {
+                    it.copy(
+                        usbFlashProgress = null,
+                        usbFlashStatus = done,
+                        usbFlashError = false,
+                        message = "Flashed $label over USB-C",
+                    )
+                }
+            },
+            onFailure = { e ->
+                setUsbFlashError("USB flash failed: ${e.message ?: "unknown error"}")
+            },
+        )
+    }
+
+    private fun setUsbFlashError(reason: String) {
+        _state.update {
+            it.copy(
+                usbFlashProgress = null,
+                usbFlashStatus = reason,
+                usbFlashError = true,
+                message = reason,
+            )
+        }
+    }
 
     private var firmwareWatchJob: Job? = null
 

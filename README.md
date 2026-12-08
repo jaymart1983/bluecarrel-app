@@ -33,20 +33,27 @@ nothing else.
   app closed.
 - **Store on the reader.** The reader can browse the catalogue itself; the phone
   answers its requests over Bluetooth.
-- **Firmware updates.** The app checks an update page for a newer reader build,
-  downloads it, checks its SHA-256 and sends it with its signature. The reader
-  installs only signed, newer builds and asks **Update now / Later / Cancel**;
-  Later installs the next time it sleeps. Automatic download can be switched on
-  in Reader settings.
+- **Firmware updates (Bluetooth & USB-C).** Over Bluetooth, the app checks an
+  update page for a newer reader build, downloads it, checks its SHA-256 and
+  sends it with its signature. The reader installs only signed, newer builds and
+  asks **Update now / Later / Cancel**; Later installs the next time it sleeps.
+  Automatic download can be switched on in Reader settings. For first-time
+  install on a stock X4 Pro or recovery without a computer, **Firmware → Install
+  over USB-C** flashes the ESP32-S3 directly from your Android phone over a
+  USB-C data cable and verifies the write with MD5.
 
 ## Requirements
 
-- Android 10 (API 29) or later with Bluetooth LE.
+- Android 10 (API 29) or later with Bluetooth LE (and USB Host/OTG if flashing
+  firmware over a USB-C cable).
 - An Xteink X4 Pro running
-  [Bluecarrel firmware](https://github.com/jaymart1983/bluecarrel-firmware).
+  [Bluecarrel firmware](https://github.com/jaymart1983/bluecarrel-firmware) (or
+  a stock X4 Pro connected over USB-C for initial flashing).
 - A [Calibre-Web Automated](https://github.com/crocodilestick/Calibre-Web-Automated)
   server with OPDS and kosync enabled, reachable from the phone over **HTTPS**.
-  Plain `http://` is refused, including on a LAN or VPN.
+  Plain `http://` is refused, including on a LAN or VPN. See the full
+  **[Calibre-Web Automated setup guide](docs/cwa-setup.md)** for exact proxy,
+  auth, and `curl` verification steps.
 
 ## Setup
 
@@ -54,13 +61,20 @@ nothing else.
    [releases page](https://github.com/jaymart1983/bluecarrel-app/releases) and
    open the app. Allow Bluetooth and notifications, and allow background use
    when asked (needed for sync with the app closed).
-2. **Settings:** enter the server URL (must start with `https://`, for example
-   `https://books.example.com`) and your Calibre-Web account. The OPDS
-   catalogue and kosync both use it. The account is sent only to that server.
-3. On the reader, tap the Power button to open the Control Centre and tap
+2. *(First-time install on a stock X4 Pro)* Tap the **X4 Pro** pill in the top
+   bar → **Firmware**, wake the reader, connect it to your phone with a USB-C
+   data cable, and tap **Flash latest over USB-C**. (To save a 16 MB backup of
+   stock firmware before replacing it, run `esptool.py read_flash` on a computer
+   first.)
+3. **Configure CWA:** see [docs/cwa-setup.md](docs/cwa-setup.md), then open
+   **More → Calibre** and enter your server URL (must start with `https://`,
+   origin only, for example `https://books.example.com`) and your Calibre-Web
+   account. The OPDS catalogue and kosync both use it. The account is sent only
+   to that server.
+4. On the reader, tap the Power button to open the Control Centre and tap
    **Settings**. In the app, tap **Pair** and enter the passkey the reader shows
    in Android's pairing dialog.
-4. Optional: set an **update page** (see below). Blank uses
+5. Optional: set an **update page** (see below). Blank uses
    `https://github.com/jaymart1983/bluecarrel-firmware/releases/latest/download/`.
 
 To pair again: **Forget pairing** in the app, remove the reader in Android's

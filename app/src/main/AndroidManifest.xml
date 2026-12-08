@@ -58,6 +58,10 @@
     <uses-feature
         android:name="android.hardware.bluetooth_le"
         android:required="true" />
+    <!-- Optional: enables first-time and recovery ESP32-S3 flashing over a USB-C cable. -->
+    <uses-feature
+        android:name="android.hardware.usb.host"
+        android:required="false" />
 
     <!-- Package visibility (API 30+). "Open in KOReader" is greyed out unless
          some activity can actually view an EPUB, and that question is asked of
