@@ -4,10 +4,15 @@ Android companion app that links e-readers to your own ebook library over
 Bluetooth. It keeps the reader's library, reading positions and firmware in sync
 with your own server.
 
+```text
+Kindle (optional: shelfback) ──▶ Calibre-Web Automated (HTTPS) ──▶ Bluecarrel app (this repo) ──▶ Xteink X4 Pro (Bluecarrel firmware)
+```
+
 Currently supports the **Xteink X4 Pro** running
 [Bluecarrel firmware](https://github.com/jaymart1983/bluecarrel-firmware), with a
 [Calibre-Web Automated](https://github.com/crocodilestick/Calibre-Web-Automated)
-server as the library.
+server as the library. If you also want books from a Kindle pulled into CWA
+automatically, see [shelfback](https://github.com/jaymart1983/shelfback).
 
 No DRM handling, no Xteink cloud. The app talks to your server and your reader,
 nothing else.
@@ -57,24 +62,32 @@ nothing else.
 
 ## Setup
 
-1. Install the APK from the
-   [releases page](https://github.com/jaymart1983/bluecarrel-app/releases) and
-   open the app. Allow Bluetooth and notifications, and allow background use
-   when asked (needed for sync with the app closed).
-2. *(First-time install on a stock X4 Pro)* Tap the **X4 Pro** pill in the top
-   bar → **Firmware**, wake the reader, connect it to your phone with a USB-C
-   data cable, and tap **Flash latest over USB-C**. (To save a 16 MB backup of
-   stock firmware before replacing it, run `esptool.py read_flash` on a computer
-   first.)
-3. **Configure CWA:** see [docs/cwa-setup.md](docs/cwa-setup.md), then open
+1. **Install the APK:** download the latest `.apk` from the
+   [releases page](https://github.com/jaymart1983/bluecarrel-app/releases) on
+   your phone (allow **Install unknown apps** when Android prompts) and open
+   Bluecarrel. Grant Bluetooth and notification permissions, and allow
+   unrestricted background battery use when asked (needed so BLE sync works with
+   the app closed). Future app updates can be installed directly from **More →
+   Updates**.
+2. **Flash the X4 Pro** *(first-time install on a stock reader)*: tap the
+   **X4 Pro** pill in the top bar → **Firmware**, wake the reader, connect it to
+   your phone with a USB-C data cable, and tap **Flash latest over USB-C**.
+   *(Want a 16 MB backup of stock firmware first, or prefer flashing from a PC?
+   See [First install over USB](https://github.com/jaymart1983/bluecarrel-firmware#first-install-over-usb).)*
+3. **Configure CWA:** follow [docs/cwa-setup.md](docs/cwa-setup.md), then open
    **More → Calibre** and enter your server URL (must start with `https://`,
    origin only, for example `https://books.example.com`) and your Calibre-Web
    account. The OPDS catalogue and kosync both use it. The account is sent only
    to that server.
-4. On the reader, tap the Power button to open the Control Centre and tap
-   **Settings**. In the app, tap **Pair** and enter the passkey the reader shows
-   in Android's pairing dialog.
-5. Optional: set an **update page** (see below). Blank uses
+4. **Pair over Bluetooth:** on the reader, tap the Power button to open the
+   Control Centre and tap **Settings**. In the app, tap **More → Bluetooth →
+   Pair** (or **Pair** from the top bar pill) and enter the 6-digit passkey the
+   reader shows in Android's pairing dialog.
+5. **Sync books:** browse your CWA catalogue in the **Store** tab and mark books
+   **Offline** — they download to the phone and mirror to the reader
+   automatically.
+6. *Optional:* set a custom firmware **Update page** under **More → Updates**
+   (see below). Leaving it blank uses
    `https://github.com/jaymart1983/bluecarrel-firmware/releases/latest/download/`.
 
 To pair again: **Forget pairing** in the app, remove the reader in Android's
