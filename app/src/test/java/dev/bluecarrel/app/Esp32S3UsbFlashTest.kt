@@ -1,13 +1,16 @@
 package dev.bluecarrel.app
 
+import dev.bluecarrel.app.usb.AndroidUsbCdcTransport
 import dev.bluecarrel.app.usb.Esp32S3SlipProtocol
 import dev.bluecarrel.app.usb.EspImageKind
 import dev.bluecarrel.app.usb.EspImageValidator
 import dev.bluecarrel.app.usb.FlashSegment
 import dev.bluecarrel.app.usb.UsbFlashPhase
+import dev.bluecarrel.app.usb.UsbReaderInfo
 import dev.bluecarrel.app.usb.UsbSerialTransport
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
@@ -353,5 +356,84 @@ class Esp32S3UsbFlashTest {
             }
             return out.toByteArray()
         }
+    }
+
+    @Test
+    fun `supported USB reader classification accepts Espressif CDC and rejects other adapters`() {
+        assertTrue(
+            AndroidUsbCdcTransport.isSupportedReader(
+                vendorId = AndroidUsbCdcTransport.ESPRESSIF_VID,
+                productId = AndroidUsbCdcTransport.ESP32_S3_USB_JTAG_PID,
+                hasCdcAcm = true,
+            )
+        )
+        assertTrue(
+            AndroidUsbCdcTransport.isSupportedReader(
+                vendorId = AndroidUsbCdcTransport.ESPRESSIF_VID,
+                productId = 0x0002, // TinyUSB CDC
+                hasCdcAcm = true,
+            )
+        )
+        assertFalse(
+            AndroidUsbCdcTransport.isSupportedReader(
+                vendorId = 0x1A86, // CH340 USB-serial adapter (not an ESP32-S3 reader)
+                productId = 0x7523,
+                hasCdcAcm = true,
+            )
+        )
+        assertFalse(
+            AndroidUsbCdcTransport.isSupportedReader(
+                vendorId = AndroidUsbCdcTransport.ESPRESSIF_VID,
+                productId = AndroidUsbCdcTransport.ESP32_S3_USB_JTAG_PID,
+                hasCdcAcm = false,
+            )
+        )
+    }
+
+    @Test
+    fun `UiState exposes only supported USB readers as connected and honors picker selection`() {
+        val unsupported = UsbReaderInfo(
+            deviceName = "/dev/bus/usb/001/002",
+            vendorId = 0x1A86,
+            productId = 0x7523,
+            productName = "USB Serial",
+            isRomJtagSerial = false,
+            isEspressif = false,
+            hasPermission = true,
+        )
+        val x4Tiny = UsbReaderInfo(
+            deviceName = "/dev/bus/usb/001/003",
+            vendorId = AndroidUsbCdcTransport.ESPRESSIF_VID,
+            productId = 0x0002,
+            productName = null,
+            isRomJtagSerial = false,
+            isEspressif = true,
+            hasPermission = false,
+        )
+        val x4Rom = UsbReaderInfo(
+            deviceName = "/dev/bus/usb/001/004",
+            vendorId = AndroidUsbCdcTransport.ESPRESSIF_VID,
+            productId = AndroidUsbCdcTransport.ESP32_S3_USB_JTAG_PID,
+            productName = "USB JTAG/serial debug unit",
+            isRomJtagSerial = true,
+            isEspressif = true,
+            hasPermission = true,
+        )
+
+        val onlyUnsupported = UiState(usbReaders = listOf(unsupported))
+        assertFalse(onlyUnsupported.usbConnected)
+        assertNull(onlyUnsupported.activeUsbReader)
+        assertFalse(unsupported.isSupported)
+        assertNull(unsupported.supportedModelName)
+
+        val withSupported = UiState(
+            usbReaders = listOf(x4Rom, x4Tiny, unsupported),
+            selectedUsbDeviceName = x4Tiny.deviceName,
+        )
+        assertTrue(withSupported.usbConnected)
+        assertEquals(2, withSupported.supportedUsbReaders.size)
+        assertEquals(x4Tiny.deviceName, withSupported.activeUsbReader?.deviceName)
+        assertEquals("Xteink X4 Pro", x4Tiny.displayTitle)
+        assertTrue(x4Rom.subtitle.contains("bootloader ready"))
     }
 }

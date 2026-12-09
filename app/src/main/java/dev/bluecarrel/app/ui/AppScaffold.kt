@@ -78,6 +78,7 @@ import dev.bluecarrel.app.data.HTTPS_REQUIRED
 import dev.bluecarrel.app.data.HttpGuard
 import dev.bluecarrel.app.usb.UsbFlashPhase
 import dev.bluecarrel.app.usb.UsbFlashProgress
+import dev.bluecarrel.app.usb.UsbReaderInfo
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
@@ -110,6 +111,7 @@ fun AppScaffold(vm: MainViewModel) {
     var overflowOpen by remember { mutableStateOf(false) }
     var showDeviceSettings by remember { mutableStateOf(false) }
     var showPairing by remember { mutableStateOf(false) }
+    var showUsbPicker by remember { mutableStateOf(false) }
     /** The book whose detail sheet is open, if any. Held by filename because
      *  the row object is replaced whenever the shelf or the catalogue reloads. */
     var detailOf by remember { mutableStateOf<String?>(null) }
@@ -154,9 +156,9 @@ fun AppScaffold(vm: MainViewModel) {
             TopAppBar(
                 title = { Text("Bluecarrel") },
                 actions = {
-                    // No reader, no pill: an unpaired app pairs from the overflow menu.
-                    // Not while the picker is only scanning; once a reader has been
-                    // chosen it stays up for the pairing, so the progress is visible.
+                    // Paired reader pill (also carries the USB-C icon when attached).
+                    // When unpaired, surface a USB pill as soon as a USB-C device is
+                    // attached so the user can pick and connect a supported reader.
                     if (state.hasStoredPairing || state.pairingReaderName != null) {
                         ReaderStatusAction(
                             state = state,
@@ -165,6 +167,12 @@ fun AppScaffold(vm: MainViewModel) {
                             onDisconnect = { vm.disconnectReader() },
                             onDeviceSettings = { showDeviceSettings = true },
                             onFirmware = { settingsSection = SettingsSection.FIRMWARE },
+                        )
+                    } else if (state.usbReaders.isNotEmpty() || state.usbFlashProgress != null) {
+                        UsbStatusAction(
+                            state = state,
+                            onOpenPicker = { showUsbPicker = true },
+                            onOpenFirmware = { settingsSection = SettingsSection.FIRMWARE },
                         )
                     }
                     // One refresh, not two: the catalogue AND the reader, so the
@@ -229,6 +237,26 @@ fun AppScaffold(vm: MainViewModel) {
                                     enabled = !state.link.busy && state.pairingReaderName == null,
                                     leadingIcon = { Icon(BluetoothVector, null) },
                                     onClick = { overflowOpen = false; showPairing = true },
+                                )
+                                DropdownMenuItem(
+                                    text = {
+                                        Text(
+                                            if (state.usbConnected) "Connect over USB-C (detected)"
+                                            else "Connect over USB-C"
+                                        )
+                                    },
+                                    leadingIcon = {
+                                        Icon(
+                                            UsbVector,
+                                            null,
+                                            tint = if (state.usbConnected) READER_CONNECTED
+                                            else LocalContentColor.current,
+                                        )
+                                    },
+                                    onClick = {
+                                        overflowOpen = false
+                                        showUsbPicker = true
+                                    },
                                 )
                                 HorizontalDivider()
                             }
@@ -403,6 +431,7 @@ fun AppScaffold(vm: MainViewModel) {
             onCheckFirmware = { vm.checkFirmware() },
             onInstallFirmware = { vm.installLatestFirmware(); settingsSection = null },
             onRefreshUsbReaders = { vm.refreshUsbReaders() },
+            onOpenUsbPicker = { showUsbPicker = true },
             onFlashLatestUsb = { vm.flashLatestFirmwareOverUsb() },
             onFlashLocalUsb = { uri, name -> vm.flashLocalFirmwareOverUsb(uri, name) },
             // The sheet stays open: the download's progress, the version and the
@@ -531,6 +560,22 @@ fun AppScaffold(vm: MainViewModel) {
             onPick = { reader ->
                 showPairing = false
                 vm.pairReader(reader.address, reader.name)
+            },
+        )
+    }
+
+    if (showUsbPicker) {
+        LaunchedEffect(Unit) { vm.refreshUsbReaders() }
+        UsbReaderPickerDialog(
+            devices = state.usbReaders,
+            selectedDeviceName = state.selectedUsbDeviceName,
+            onDismiss = { showUsbPicker = false },
+            onRefresh = { vm.refreshUsbReaders() },
+            onPick = { dev ->
+                vm.connectUsbReader(dev.deviceName) {
+                    showUsbPicker = false
+                    settingsSection = SettingsSection.FIRMWARE
+                }
             },
         )
     }
@@ -734,6 +779,19 @@ private fun ReaderStatusAction(
                     maxLines = 1,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
+                if (state.usbConnected || state.usbFlashProgress != null) {
+                    Spacer(Modifier.width(6.dp))
+                    if (state.usbFlashProgress != null) {
+                        CircularProgressIndicator(Modifier.size(14.dp), strokeWidth = 2.dp)
+                    } else {
+                        Icon(
+                            UsbVector,
+                            contentDescription = "USB-C connected",
+                            tint = READER_CONNECTED,
+                            modifier = Modifier.size(16.dp),
+                        )
+                    }
+                }
                 if (wantsAttention && !busy) {
                     Spacer(Modifier.width(6.dp))
                     Box(
@@ -774,6 +832,22 @@ private fun ReaderStatusAction(
                         detail,
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                val activeUsb = state.activeUsbReader
+                if (state.usbFlashProgress != null) {
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        "USB-C: ${state.usbFlashProgress.detail}",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.primary,
+                    )
+                } else if (activeUsb != null) {
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        "USB-C connected · ${activeUsb.displayTitle}",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = READER_CONNECTED,
                     )
                 }
             }
@@ -834,8 +908,13 @@ private fun ReaderStatusAction(
             DropdownMenuItem(
                 text = {
                     Text(
-                        fwProgress?.let { firmwareProgressLabel(it) }
-                            ?: if (updateAvailable) "Firmware update available" else "Firmware"
+                        when {
+                            state.usbFlashProgress != null -> "Flashing over USB-C…"
+                            fwProgress != null -> firmwareProgressLabel(fwProgress)
+                            updateAvailable -> "Firmware update available"
+                            state.usbConnected -> "Firmware (USB-C ready)"
+                            else -> "Firmware"
+                        }
                     )
                 },
                 leadingIcon = {
@@ -847,11 +926,73 @@ private fun ReaderStatusAction(
                             sizeDp = 24,
                             contentDescription = null,
                         )
+                    } else if (state.usbConnected) {
+                        Icon(UsbVector, null, tint = READER_CONNECTED)
                     } else {
                         Icon(Icons.Default.Build, null, tint = LocalContentColor.current)
                     }
                 },
                 onClick = { menuOpen = false; onFirmware() },
+            )
+        }
+    }
+}
+
+/**
+ * Top-bar USB pill shown for an unpaired app when a USB-C device is attached
+ * (or flashing is in progress). Tapping opens the USB picker so the user can
+ * connect to a supported reader, or jumps straight to Firmware once connected.
+ */
+@Composable
+private fun UsbStatusAction(
+    state: UiState,
+    onOpenPicker: () -> Unit,
+    onOpenFirmware: () -> Unit,
+) {
+    val active = state.activeUsbReader
+    val ready = active != null && state.selectedUsbDeviceName == active.deviceName && active.hasPermission
+    val flashing = state.usbFlashProgress != null
+    val tint = when {
+        flashing -> MaterialTheme.colorScheme.primary
+        ready -> READER_CONNECTED
+        state.usbConnected -> MaterialTheme.colorScheme.tertiary
+        else -> MaterialTheme.colorScheme.onSurfaceVariant
+    }
+    val pillLabel = when {
+        flashing -> "Flashing…"
+        ready -> "X4 Pro"
+        state.usbConnected -> "USB-C"
+        else -> "USB"
+    }
+    Surface(
+        onClick = {
+            if (flashing || ready) onOpenFirmware() else onOpenPicker()
+        },
+        shape = RoundedCornerShape(50),
+        color = MaterialTheme.colorScheme.surfaceVariant,
+        contentColor = tint,
+        modifier = Modifier.padding(end = 4.dp),
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier.padding(start = 10.dp, end = 12.dp, top = 6.dp, bottom = 6.dp),
+        ) {
+            if (flashing) {
+                CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
+            } else {
+                Icon(
+                    UsbVector,
+                    contentDescription = if (ready) "USB-C reader connected" else "USB-C device detected",
+                    tint = tint,
+                    modifier = Modifier.size(18.dp),
+                )
+            }
+            Spacer(Modifier.width(6.dp))
+            Text(
+                pillLabel,
+                style = MaterialTheme.typography.labelLarge,
+                maxLines = 1,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
         }
     }
@@ -1016,6 +1157,53 @@ private val BluetoothVector: ImageVector by lazy {
             lineTo(13f, 18.17f)
             verticalLineToRelative(-3.76f)
             lineToRelative(1.88f, 1.88f)
+            close()
+        }
+    }.build()
+}
+
+/** Material `usb` glyph, drawn inline for the same reason as [BluetoothVector]. */
+private val UsbVector: ImageVector by lazy {
+    ImageVector.Builder(
+        name = "Usb",
+        defaultWidth = 24.dp,
+        defaultHeight = 24.dp,
+        viewportWidth = 24f,
+        viewportHeight = 24f,
+    ).apply {
+        path(fill = SolidColor(Color.Black)) {
+            moveTo(15f, 7f)
+            verticalLineToRelative(4f)
+            horizontalLineToRelative(1f)
+            verticalLineToRelative(2f)
+            horizontalLineToRelative(-3f)
+            verticalLineTo(5f)
+            horizontalLineToRelative(2f)
+            lineToRelative(-3f, -4f)
+            lineToRelative(-3f, 4f)
+            horizontalLineToRelative(2f)
+            verticalLineToRelative(8f)
+            horizontalLineTo(8f)
+            verticalLineToRelative(-2.07f)
+            curveToRelative(0.7f, -0.37f, 1.2f, -1.08f, 1.2f, -1.93f)
+            curveToRelative(0f, -1.21f, -0.99f, -2.2f, -2.2f, -2.2f)
+            curveToRelative(-1.21f, 0f, -2.2f, 0.99f, -2.2f, 2.2f)
+            curveToRelative(0f, 0.85f, 0.5f, 1.56f, 1.2f, 1.93f)
+            verticalLineTo(13f)
+            curveToRelative(0f, 1.11f, 0.89f, 2f, 2f, 2f)
+            horizontalLineToRelative(3f)
+            verticalLineToRelative(3.05f)
+            curveToRelative(-0.71f, 0.37f, -1.2f, 1.1f, -1.2f, 1.95f)
+            curveToRelative(0f, 1.22f, 0.99f, 2.2f, 2.2f, 2.2f)
+            curveToRelative(1.21f, 0f, 2.2f, -0.98f, 2.2f, -2.2f)
+            curveToRelative(0f, -0.85f, -0.49f, -1.58f, -1.2f, -1.95f)
+            verticalLineTo(15f)
+            horizontalLineToRelative(3f)
+            curveToRelative(1.11f, 0f, 2f, -0.89f, 2f, -2f)
+            verticalLineToRelative(-2f)
+            horizontalLineToRelative(1f)
+            verticalLineTo(7f)
+            horizontalLineToRelative(-4f)
             close()
         }
     }.build()
@@ -1190,6 +1378,122 @@ private fun ReaderPickerDialog(
         },
         dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } },
     )
+}
+
+/**
+ * Pick a supported USB-C reader to connect to for first-time flashing or recovery.
+ * Supported devices (Espressif ESP32-S3 / Xteink X4 Pro) are selectable; other USB
+ * serial devices are shown disabled with a clear note so nothing unsupported is flashed.
+ */
+@Composable
+private fun UsbReaderPickerDialog(
+    devices: List<UsbReaderInfo>,
+    selectedDeviceName: String?,
+    onDismiss: () -> Unit,
+    onRefresh: () -> Unit,
+    onPick: (UsbReaderInfo) -> Unit,
+) {
+    val supportedCount = devices.count { it.isSupported }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        icon = { Icon(UsbVector, null) },
+        title = { Text("Connect reader over USB-C") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                when {
+                    devices.isEmpty() -> Text(
+                        "No supported reader detected on USB-C. Wake your Xteink X4 Pro and " +
+                            "plug it into your phone with a USB-C data cable, then tap Refresh.",
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                    else -> {
+                        Column(Modifier.heightIn(max = 280.dp).verticalScroll(rememberScrollState())) {
+                            devices.forEach { dev ->
+                                UsbReaderRow(
+                                    device = dev,
+                                    connected = dev.isSupported &&
+                                        dev.deviceName == selectedDeviceName &&
+                                        dev.hasPermission,
+                                    onClick = { if (dev.isSupported) onPick(dev) },
+                                )
+                            }
+                        }
+                        Text(
+                            if (supportedCount > 0) {
+                                "Tap a supported reader to grant USB access and open Firmware."
+                            } else {
+                                "No supported reader detected. Only the Xteink X4 Pro (ESP32-S3) " +
+                                    "can be connected over USB-C."
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onRefresh) { Text("Refresh") }
+        },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } },
+    )
+}
+
+@Composable
+private fun UsbReaderRow(
+    device: UsbReaderInfo,
+    connected: Boolean,
+    onClick: () -> Unit,
+) {
+    val contentAlpha = if (device.isSupported) 1f else 0.45f
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(8.dp))
+            .then(if (device.isSupported) Modifier.clickable(onClick = onClick) else Modifier)
+            .padding(horizontal = 8.dp, vertical = 10.dp),
+    ) {
+        Icon(
+            UsbVector,
+            null,
+            tint = when {
+                connected -> READER_CONNECTED
+                device.isSupported -> MaterialTheme.colorScheme.primary
+                else -> MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = contentAlpha)
+            },
+            modifier = Modifier.size(20.dp),
+        )
+        Spacer(Modifier.width(12.dp))
+        Column(Modifier.weight(1f)) {
+            Text(
+                device.displayTitle,
+                style = MaterialTheme.typography.bodyLarge,
+                color = MaterialTheme.colorScheme.onSurface.copy(alpha = contentAlpha),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Text(
+                device.subtitle,
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = contentAlpha),
+            )
+        }
+        Spacer(Modifier.width(8.dp))
+        Text(
+            when {
+                connected -> "Connected"
+                device.isSupported -> "Connect"
+                else -> "Unsupported"
+            },
+            style = MaterialTheme.typography.labelSmall,
+            color = when {
+                connected -> READER_CONNECTED
+                device.isSupported -> MaterialTheme.colorScheme.primary
+                else -> MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = contentAlpha)
+            },
+        )
+    }
 }
 
 @Composable
@@ -1879,6 +2183,7 @@ private fun SettingsSheet(
     onCheckFirmware: () -> Unit,
     onInstallFirmware: () -> Unit,
     onRefreshUsbReaders: () -> Unit,
+    onOpenUsbPicker: () -> Unit,
     onFlashLatestUsb: () -> Unit,
     onFlashLocalUsb: (Uri, String) -> Unit,
     onCheckAppUpdate: () -> Unit,
@@ -2119,18 +2424,33 @@ private fun SettingsSheet(
                     HorizontalDivider(Modifier.padding(vertical = 6.dp))
 
                     Text("Install over USB-C", style = MaterialTheme.typography.titleMedium)
-                    val usbDevice = state.usbReaders.firstOrNull()
-                    Text(
+                    val usbDevice = state.activeUsbReader
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
                         if (usbDevice != null) {
-                            "USB detected: ${usbDevice.label}"
-                        } else {
-                            "First-time install or recovery from this phone. Wake the X4 Pro and " +
-                                "connect it with a USB-C data cable."
-                        },
-                        style = MaterialTheme.typography.bodySmall,
-                        color = if (usbDevice != null) MaterialTheme.colorScheme.primary
-                        else MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
+                            Icon(
+                                UsbVector,
+                                contentDescription = "USB-C connected",
+                                tint = READER_CONNECTED,
+                                modifier = Modifier.size(18.dp),
+                            )
+                        }
+                        Text(
+                            if (usbDevice != null) {
+                                "USB-C connected: ${usbDevice.label}"
+                            } else if (state.usbReaders.isNotEmpty()) {
+                                "Attached USB device is not a supported Xteink X4 Pro (ESP32-S3)."
+                            } else {
+                                "First-time install or recovery from this phone. Wake the X4 Pro and " +
+                                    "connect it with a USB-C data cable."
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = if (usbDevice != null) READER_CONNECTED
+                            else MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
 
                     state.usbFlashProgress?.let { up ->
                         Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
@@ -2171,7 +2491,7 @@ private fun SettingsSheet(
 
                     Button(
                         onClick = { confirmUsbLatest = true },
-                        enabled = !usbBusy && config.effectiveUpdatesUrl.isNotBlank(),
+                        enabled = !usbBusy && usbDevice != null && config.effectiveUpdatesUrl.isNotBlank(),
                         modifier = Modifier.fillMaxWidth(),
                     ) {
                         Text(
@@ -2184,14 +2504,24 @@ private fun SettingsSheet(
                     }
                     OutlinedButton(
                         onClick = { usbBinPicker.launch(arrayOf("*/*")) },
-                        enabled = !usbBusy,
+                        enabled = !usbBusy && usbDevice != null,
                         modifier = Modifier.fillMaxWidth(),
                     ) { Text("Flash a .bin file over USB-C\u2026") }
-                    TextButton(
-                        onClick = onRefreshUsbReaders,
-                        enabled = !usbBusy,
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
                         modifier = Modifier.fillMaxWidth(),
-                    ) { Text("Refresh USB device") }
+                    ) {
+                        TextButton(
+                            onClick = onOpenUsbPicker,
+                            enabled = !usbBusy,
+                            modifier = Modifier.weight(1f),
+                        ) { Text("Choose USB device\u2026") }
+                        TextButton(
+                            onClick = onRefreshUsbReaders,
+                            enabled = !usbBusy,
+                            modifier = Modifier.weight(1f),
+                        ) { Text("Refresh USB") }
+                    }
 
                     if (confirmUsbLatest) {
                         AlertDialog(

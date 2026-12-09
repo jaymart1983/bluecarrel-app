@@ -1,12 +1,17 @@
 package dev.bluecarrel.app
 
 import android.app.Application
+import android.content.BroadcastReceiver
 import android.content.ComponentCallbacks
+import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.res.Configuration
+import android.hardware.usb.UsbManager
 import android.net.Uri
 import android.provider.OpenableColumns
 import android.provider.Settings
+import androidx.core.content.ContextCompat
 import androidx.lifecycle.AndroidViewModel
 import dev.bluecarrel.app.sync.ReaderPresence
 import dev.bluecarrel.app.sync.ReaderSyncService
@@ -414,6 +419,8 @@ data class UiState(
     val firmwareChecking: Boolean = false,
     /** Connected USB-C CDC devices (Espressif first), for USB-C flashing. */
     val usbReaders: List<UsbReaderInfo> = emptyList(),
+    /** USB deviceName explicitly selected via the USB picker (or auto-matched), or null. */
+    val selectedUsbDeviceName: String? = null,
     /** Active USB-C ESP32-S3 flashing operation, or null when idle. */
     val usbFlashProgress: UsbFlashProgress? = null,
     /** Outcome note of the most recent USB-C flash attempt. */
@@ -489,6 +496,19 @@ data class UiState(
     val readingSyncedProgress: Progress? = null,
 ) {
     val connected: Boolean get() = connection == BleConnection.CONNECTED
+
+    /** Supported USB-C ESP32-S3 readers currently attached to the phone. */
+    val supportedUsbReaders: List<UsbReaderInfo>
+        get() = usbReaders.filter { it.isSupported }
+
+    /** True when at least one supported reader is attached over USB-C. */
+    val usbConnected: Boolean
+        get() = supportedUsbReaders.isNotEmpty()
+
+    /** The explicitly selected supported USB reader, or the best attached one. */
+    val activeUsbReader: UsbReaderInfo?
+        get() = supportedUsbReaders.firstOrNull { it.deviceName == selectedUsbDeviceName }
+            ?: supportedUsbReaders.firstOrNull()
 
     /**
      * The reader is asking, on its own screen, whether to remember this phone.
@@ -785,8 +805,32 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     private val autoPairTried = mutableSetOf<String>()
     private var autoPairJob: Job? = null
 
+    private val usbAttachmentReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            val action = intent?.action ?: return
+            if (action == UsbManager.ACTION_USB_DEVICE_ATTACHED ||
+                action == UsbManager.ACTION_USB_DEVICE_DETACHED
+            ) {
+                refreshUsbReaders()
+            }
+        }
+    }
+
     init {
         app.registerComponentCallbacks(configWatcher)
+        runCatching {
+            val usbFilter = IntentFilter().apply {
+                addAction(UsbManager.ACTION_USB_DEVICE_ATTACHED)
+                addAction(UsbManager.ACTION_USB_DEVICE_DETACHED)
+            }
+            ContextCompat.registerReceiver(
+                app,
+                usbAttachmentReceiver,
+                usbFilter,
+                ContextCompat.RECEIVER_EXPORTED,
+            )
+        }
+        refreshUsbReaders()
         // PHY and priority reports arrive on Bluetooth threads.
         ble.onLinkEvent = { text ->
             viewModelScope.launch {
@@ -5390,7 +5434,47 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     fun refreshUsbReaders() {
         val found = runCatching { AndroidUsbCdcTransport.findCandidateReaders(getApplication()) }
             .getOrDefault(emptyList())
-        _state.update { it.copy(usbReaders = found) }
+        _state.update { s ->
+            val stillPresent = s.selectedUsbDeviceName?.takeIf { sel ->
+                found.any { it.deviceName == sel && it.isSupported }
+            }
+            s.copy(
+                usbReaders = found,
+                selectedUsbDeviceName = stillPresent,
+            )
+        }
+    }
+
+    /**
+     * Connects to a supported USB-C reader picked by the user (requesting Android
+     * USB Host permission if needed) and invokes [onConnected] once ready.
+     */
+    fun connectUsbReader(deviceName: String, onConnected: () -> Unit = {}) = viewModelScope.launch {
+        refreshUsbReaders()
+        val chosen = _state.value.usbReaders.firstOrNull { it.deviceName == deviceName }
+        if (chosen == null) {
+            _state.update { it.copy(message = "USB device disconnected — plug it in and refresh") }
+            return@launch
+        }
+        if (!chosen.isSupported) {
+            _state.update { it.copy(message = "Unsupported USB device — only Xteink X4 Pro (ESP32-S3) is supported") }
+            return@launch
+        }
+        val granted = runCatching {
+            AndroidUsbCdcTransport.requestPermission(getApplication(), deviceName)
+        }.getOrDefault(false)
+        refreshUsbReaders()
+        if (granted) {
+            _state.update {
+                it.copy(
+                    selectedUsbDeviceName = deviceName,
+                    message = "Connected to ${chosen.displayTitle} over USB-C",
+                )
+            }
+            onConnected()
+        } else {
+            _state.update { it.copy(message = "USB permission was denied") }
+        }
     }
 
     /**
@@ -5514,8 +5598,12 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     private suspend fun flashValidatedBytesOverUsb(validated: ValidatedEspImage, label: String) {
+        val preferredName = _state.value.activeUsbReader?.deviceName
         val outcome = runCatching {
-            val transport = AndroidUsbCdcTransport.openForFlashing(getApplication()) { p ->
+            val transport = AndroidUsbCdcTransport.openForFlashing(
+                context = getApplication(),
+                preferredDeviceName = preferredName,
+            ) { p ->
                 _state.update { it.copy(usbFlashProgress = p) }
             }
             withContext(Dispatchers.IO) {
@@ -6339,6 +6427,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             kosyncJob?.isActive == true || calibreJob?.isActive == true ||
             relinkJob?.isActive == true || addingToCalibre.isNotEmpty() ||
             _state.value.transfer != null ||
+            _state.value.usbFlashProgress != null ||
             // The reader reboots mid-install; the watch must outlive the dropped link.
             _state.value.firmwareProgress?.phase == FirmwarePhase.INSTALLING
 
@@ -6349,6 +6438,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     override fun onCleared() {
         super.onCleared()
         getApplication<Application>().unregisterComponentCallbacks(configWatcher)
+        runCatching { getApplication<Application>().unregisterReceiver(usbAttachmentReceiver) }
         // Not launched on viewModelScope: that scope is already cancelled here.
         ble.disconnect()
     }
