@@ -1,8 +1,18 @@
 # Bluecarrel
 
-Android companion app for the **Xteink X4 Pro** running the CrossPoint X4 Pro
-firmware. It keeps the reader's library, reading positions and firmware in sync
-with your own Calibre-Web Automated server, over Bluetooth.
+Android companion app that links e-readers to your own ebook library over
+Bluetooth. It keeps the reader's library, reading positions and firmware in sync
+with your own server.
+
+```text
+Kindle (optional: shelfback) ──▶ Calibre-Web Automated (HTTPS) ──▶ Bluecarrel app (this repo) ──▶ Xteink X4 Pro (Bluecarrel firmware)
+```
+
+Currently supports the **Xteink X4 Pro** running
+[Bluecarrel firmware](https://github.com/jaymart1983/bluecarrel-firmware), with a
+[Calibre-Web Automated](https://github.com/crocodilestick/Calibre-Web-Automated)
+server as the library. If you also want books from a Kindle pulled into CWA
+automatically, see [shelfback](https://github.com/jaymart1983/shelfback).
 
 No DRM handling, no Xteink cloud. The app talks to your server and your reader,
 nothing else.
@@ -23,9 +33,10 @@ The test builds use encrypted pairing and signed firmware, so install the firmwa
 
 ## What it does
 
-- **Bluetooth link.** Pair once with the code shown on the reader. After that the
-  phone is a trusted host and reconnects on its own. The reader shows the phone's
-  name.
+- **Bluetooth link.** Pair once with the passkey shown on the reader. The link is
+  bonded and encrypted, and the app and reader prove a shared secret to each
+  other on every connect. After pairing the app connects only to that reader.
+  The reader shows the phone's name.
 - **Library.** Browse and search your Calibre-Web Automated catalogue (OPDS).
   Books you mark offline are downloaded to the phone and mirrored to the reader.
   Removing one removes it from both. If the book is open on the reader, the app
@@ -41,51 +52,88 @@ The test builds use encrypted pairing and signed firmware, so install the firmwa
   app closed.
 - **Store on the reader.** The reader can browse the catalogue itself; the phone
   answers its requests over Bluetooth.
-- **Firmware updates.** The app checks an update page for a newer reader build,
-  downloads it, checks its SHA-256 and sends it to the reader. The reader asks
-  **Update now / Later / Cancel**; Later installs the next time it sleeps.
-  Automatic download can be switched on in Reader settings.
+- **Firmware updates (Bluetooth & USB-C).** Over Bluetooth, the app checks an
+  update page for a newer reader build, downloads it, checks its SHA-256 and
+  sends it with its signature. The reader installs only signed, newer builds and
+  asks **Update now / Later / Cancel**; Later installs the next time it sleeps.
+  Automatic download can be switched on in Reader settings. For first-time
+  install on a stock X4 Pro or recovery without a computer, **Firmware → Install
+  over USB-C** flashes the ESP32-S3 directly from your Android phone over a
+  USB-C data cable and verifies the write with MD5.
 
 ## Requirements
 
-- Android 10 (API 29) or later with Bluetooth LE.
-- An Xteink X4 Pro running the CrossPoint X4 Pro firmware
-  ([Bluecarrel firmware](https://github.com/jaymart1983/bluecarrel-firmware)).
+- Android 10 (API 29) or later with Bluetooth LE (and USB Host/OTG if flashing
+  firmware over a USB-C cable).
+- An Xteink X4 Pro running
+  [Bluecarrel firmware](https://github.com/jaymart1983/bluecarrel-firmware) (or
+  a stock X4 Pro connected over USB-C for initial flashing).
 - A [Calibre-Web Automated](https://github.com/crocodilestick/Calibre-Web-Automated)
-  server with OPDS and kosync enabled, reachable from the phone (LAN, VPN or a
-  tunnel).
+  server with OPDS and kosync enabled, reachable from the phone over **HTTPS**.
+  Plain `http://` is refused, including on a LAN or VPN. See the full
+  **[Calibre-Web Automated setup guide](docs/cwa-setup.md)** for exact proxy,
+  auth, and `curl` verification steps.
 
 ## Setup
 
-1. Install the APK and open the app. Allow Bluetooth and notifications, and allow
-   background use when asked (needed for sync with the app closed).
-2. **Settings:** enter the server URL (for example `https://books.example.com`)
-   and your Calibre-Web account. The OPDS catalogue and kosync both use it.
-3. On the reader, tap the Power button to open the Control Centre and tap
-   **Settings**. Enter the pairing code it shows into the app.
-4. Optional: set an **update page** URL to receive firmware updates (see below).
+1. **Install the APK:** download the latest `.apk` from the
+   [releases page](https://github.com/jaymart1983/bluecarrel-app/releases) on
+   your phone (allow **Install unknown apps** when Android prompts) and open
+   Bluecarrel. Grant Bluetooth and notification permissions, and allow
+   unrestricted background battery use when asked (needed so BLE sync works with
+   the app closed). Future app updates can be installed directly from **More →
+   Updates**.
+2. **Flash the X4 Pro** *(first-time install on a stock reader)*: tap the
+   **X4 Pro** pill in the top bar → **Firmware**, wake the reader, connect it to
+   your phone with a USB-C data cable, and tap **Flash latest over USB-C**.
+   *(Want a 16 MB backup of stock firmware first, or prefer flashing from a PC?
+   See [First install over USB](https://github.com/jaymart1983/bluecarrel-firmware#first-install-over-usb).)*
+3. **Configure CWA:** follow [docs/cwa-setup.md](docs/cwa-setup.md), then open
+   **More → Calibre** and enter your server URL (must start with `https://`,
+   origin only, for example `https://books.example.com`) and your Calibre-Web
+   account. The OPDS catalogue and kosync both use it. The account is sent only
+   to that server.
+4. **Pair over Bluetooth:** on the reader, tap the Power button to open the
+   Control Centre and tap **Settings**. In the app, tap **More → Bluetooth →
+   Pair** (or **Pair** from the top bar pill) and enter the 6-digit passkey the
+   reader shows in Android's pairing dialog.
+5. **Sync books:** browse your CWA catalogue in the **Store** tab and mark books
+   **Offline** — they download to the phone and mirror to the reader
+   automatically.
+6. *Optional:* set a custom firmware **Update page** under **More → Updates**
+   (see below). Leaving it blank uses
+   `https://github.com/jaymart1983/bluecarrel-firmware/releases/latest/download/`.
+
+To pair again: **Forget pairing** in the app, remove the reader in Android's
+Bluetooth settings, then pair as above.
 
 If the app stops connecting after an update of the app itself, turn the phone's
 Bluetooth off and on.
 
 ## Hosting firmware updates
 
-The update page is any static web server. Put the firmware image next to a
+The update page is any static HTTPS server (GitHub release downloads work). Put
+the firmware image, named `bluecarrel-x4pro-<version>.bin`, next to a
 `firmware.json`:
 
 ```json
 {
   "version": "20260914.0032",
-  "file": "crosspoint-x4pro-20260914.0032.bin",
+  "file": "bluecarrel-x4pro-20260914.0032.bin",
   "size": 4661136,
-  "sha256": "6f2647312e9b52fdfddd029b905472e5936b15f64742ae8a902497d1eeb764b3"
+  "sha256": "6f2647312e9b52fdfddd029b905472e5936b15f64742ae8a902497d1eeb764b3",
+  "signature": "3045022100…"
 }
 ```
 
 `version` is the firmware's build stamp (`yyyyMMdd.HHmm`). The app compares it
 with the version the reader reports and offers the update when the page is
 newer. `size` and `sha256` must describe `file` exactly; the app refuses an image
-that does not match.
+that does not match or is over 8 MB. `signature` is the DER ECDSA P-256
+signature, in lowercase hex, over `X4FW1|<version>|<sha256>`, made with the
+firmware signing key (`scripts/make_firmware_json.sh` in the firmware repo
+writes it). The app refuses a manifest without one, and the reader refuses an
+image whose signature does not verify.
 
 ## Build
 
@@ -104,6 +152,36 @@ it.
 When publishing a build, bump both `versionCode` and `versionName` in
 `app/build.gradle.kts`; Android only offers an APK as an update when
 `versionCode` increases.
+
+### Automatic releases (GitHub Actions)
+
+`.github/workflows/release.yml` runs the unit tests on every push to
+`security-v2` or `main` and automatically builds, signs, verifies and publishes
+a GitHub Release (`v<versionName>-test`, `bluecarrel-<versionName>-test.apk`,
+`SHA256SUMS` and `SHA-256: …` release notes) whenever `versionName` in
+`app/build.gradle.kts` does not yet have a release. Pushing a `v<version>` tag
+publishes a full release; **Actions → Release Bluecarrel Android app → Run
+workflow** publishes the current `versionName` on demand.
+
+The workflow refuses to publish an unsigned or debug-signed APK. Add these four
+repository secrets under **Settings → Secrets and variables → Actions** using
+the same keystore that signed the build already on your phone:
+
+- `ANDROID_KEYSTORE_BASE64` — base64-encoded keystore file
+  (`base64 -w 0 keystore/x4sync.jks` on Linux, or
+  `base64 -i keystore/x4sync.jks | tr -d '\n'` on macOS)
+- `ANDROID_KEYSTORE_PASSWORD` — keystore password (`storePassword`)
+- `ANDROID_KEY_ALIAS` — signing key alias (`keyAlias`, e.g. `bluecarrel`)
+- `ANDROID_KEY_PASSWORD` — key password (`keyPassword`)
+
+With the GitHub CLI (`gh`) on the machine that holds your keystore:
+
+```bash
+base64 -w 0 keystore/x4sync.jks | gh secret set ANDROID_KEYSTORE_BASE64 -R jaymart1983/bluecarrel-app
+gh secret set ANDROID_KEYSTORE_PASSWORD -R jaymart1983/bluecarrel-app
+gh secret set ANDROID_KEY_ALIAS -R jaymart1983/bluecarrel-app
+gh secret set ANDROID_KEY_PASSWORD -R jaymart1983/bluecarrel-app
+```
 
 ## How position sync matches books
 

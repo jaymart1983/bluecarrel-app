@@ -48,9 +48,20 @@
          reader wakes while the app is closed. -->
     <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
 
+    <!-- The app's own update. Android's installer is launched with the downloaded
+         APK and refuses to open without this permission. It is not a licence to
+         install anything: the user confirms the install, on 8+ they must first
+         allow installs from this app (Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES),
+         and Android rejects an APK signed with a different key than this one. -->
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
+
     <uses-feature
         android:name="android.hardware.bluetooth_le"
         android:required="true" />
+    <!-- Optional: enables first-time and recovery ESP32-S3 flashing over a USB-C cable. -->
+    <uses-feature
+        android:name="android.hardware.usb.host"
+        android:required="false" />
 
     <!-- Package visibility (API 30+). "Open in KOReader" is greyed out unless
          some activity can actually view an EPUB, and that question is asked of
@@ -69,13 +80,13 @@
     </queries>
 
     <application
-        android:name=".X4SyncApp"
-        android:allowBackup="true"
+        android:name=".BluecarrelApp"
+        android:allowBackup="false"
         android:icon="@mipmap/ic_launcher"
         android:label="@string/app_name"
         android:networkSecurityConfig="@xml/network_security_config"
         android:supportsRtl="true"
-        android:theme="@style/Theme.X4Sync">
+        android:theme="@style/Theme.Bluecarrel">
         <activity
             android:name=".MainActivity"
             android:exported="true"
@@ -118,6 +129,7 @@
             <intent-filter>
                 <action android:name="android.intent.action.BOOT_COMPLETED" />
                 <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+                <action android:name="android.bluetooth.adapter.action.STATE_CHANGED" />
             </intent-filter>
         </receiver>
 
