@@ -69,11 +69,15 @@ nothing else.
    unrestricted background battery use when asked (needed so BLE sync works with
    the app closed). Future app updates can be installed directly from **More →
    Updates**.
-2. **Flash the X4 Pro** *(first-time install on a stock reader)*: tap the
-   **X4 Pro** pill in the top bar → **Firmware**, wake the reader, connect it to
-   your phone with a USB-C data cable, and tap **Flash latest over USB-C**.
-   *(Want a 16 MB backup of stock firmware first, or prefer flashing from a PC?
-   See [First install over USB](https://github.com/jaymart1983/bluecarrel-firmware#first-install-over-usb).)*
+2. **Flash the X4 Pro** *(first-time install on a stock reader)*: wake the
+   reader and connect it to your phone with a USB-C data cable. On an unpaired
+   app, tap the **USB-C** pill in the top bar (or **More → Connect over
+   USB-C**) to pick the supported X4 Pro in the USB picker and open
+   **Firmware**, then tap **Flash latest over USB-C**. On an already-paired
+   device, a green USB icon appears directly on your reader's pill in the top
+   bar (**pill → Firmware**). *(Want a 16 MB backup of stock firmware first, or
+   prefer flashing from a PC? See
+   [First install over USB](https://github.com/jaymart1983/bluecarrel-firmware#first-install-over-usb).)*
 3. **Configure CWA:** follow [docs/cwa-setup.md](docs/cwa-setup.md), then open
    **More → Calibre** and enter your server URL (must start with `https://`,
    origin only, for example `https://books.example.com`) and your Calibre-Web

@@ -23,7 +23,7 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import kotlin.coroutines.resume
 
-/** Summary of a USB-attached candidate reader for the Firmware UI. */
+/** Summary of a USB-attached candidate reader for the picker and Firmware UI. */
 data class UsbReaderInfo(
     val deviceName: String,
     val vendorId: Int,
@@ -33,9 +33,30 @@ data class UsbReaderInfo(
     val isEspressif: Boolean,
     val hasPermission: Boolean,
 ) {
+    /** True when this USB device is a supported ESP32-S3 reader (Xteink X4 Pro). */
+    val isSupported: Boolean
+        get() = isEspressif
+
+    /** Human-readable supported model name, or null for unsupported USB serial devices. */
+    val supportedModelName: String?
+        get() = if (isSupported) "Xteink X4 Pro" else null
+
+    val displayTitle: String
+        get() = productName?.takeIf { it.isNotBlank() } ?: supportedModelName ?: "USB serial device"
+
+    val subtitle: String
+        get() = buildString {
+            append("%04X:%04X".format(vendorId, productId))
+            when {
+                isRomJtagSerial -> append(" · Xteink X4 Pro · bootloader ready")
+                isSupported -> append(" · Xteink X4 Pro (ESP32-S3)")
+                else -> append(" · unsupported device")
+            }
+        }
+
     val label: String
         get() = buildString {
-            append(productName?.takeIf { it.isNotBlank() } ?: if (isEspressif) "ESP32-S3" else "USB serial device")
+            append(displayTitle)
             append(" (%04X:%04X)".format(vendorId, productId))
             if (isRomJtagSerial) append(" · bootloader ready")
         }
@@ -135,7 +156,11 @@ class AndroidUsbCdcTransport private constructor(
         const val ESP32_S3_USB_JTAG_PID = 0x1001
         private const val ACTION_USB_PERMISSION = "dev.bluecarrel.app.USB_FLASH_PERMISSION"
 
-        /** Lists connected USB devices that expose a CDC-ACM interface (Espressif first). */
+        /** Pure helper for device-support checks (ESP32-S3 / Xteink X4 Pro CDC-ACM). */
+        fun isSupportedReader(vendorId: Int, productId: Int, hasCdcAcm: Boolean): Boolean =
+            hasCdcAcm && vendorId == ESPRESSIF_VID && productId >= 0
+
+        /** Lists connected USB devices that expose a CDC-ACM interface (supported Espressif first). */
         fun findCandidateReaders(context: Context): List<UsbReaderInfo> {
             val mgr = context.getSystemService(Context.USB_SERVICE) as? UsbManager ?: return emptyList()
             return mgr.deviceList.values
@@ -158,20 +183,34 @@ class AndroidUsbCdcTransport private constructor(
         }
 
         /**
-         * Opens the connected reader for flashing, requesting Android USB permission if
+         * Requests Android USB Host permission for the chosen supported [deviceName]
+         * so an unpaired user can explicitly connect to a supported USB reader from the picker.
+         */
+        suspend fun requestPermission(context: Context, deviceName: String): Boolean {
+            val mgr = context.getSystemService(Context.USB_SERVICE) as? UsbManager ?: return false
+            val device = mgr.deviceList.values.firstOrNull {
+                it.deviceName == deviceName &&
+                    isSupportedReader(it.vendorId, it.productId, hasCdcAcmInterfaces(it))
+            } ?: return false
+            return ensurePermission(context, mgr, device)
+        }
+
+        /**
+         * Opens the connected supported reader for flashing, requesting Android USB permission if
          * needed. If the reader is currently running TinyUSB CDC (`0x303A` with PID != `0x1001`),
          * triggers a 1200-baud bootloader reboot and waits for `0x303A:0x1001` to appear.
          */
         suspend fun openForFlashing(
             context: Context,
+            preferredDeviceName: String? = null,
             onStatus: (UsbFlashProgress) -> Unit = {},
         ): AndroidUsbCdcTransport {
             val mgr = context.getSystemService(Context.USB_SERVICE) as? UsbManager
                 ?: throw IOException("This phone does not support USB Host (OTG)")
 
-            var device = pickBestDevice(mgr)
+            var device = pickSupportedDevice(mgr, preferredDeviceName)
                 ?: throw IOException(
-                    "No X4 Pro found on USB. Wake the reader and connect it with a USB-C data cable."
+                    "No supported X4 Pro found on USB. Wake the reader and connect it with a USB-C data cable."
                 )
 
             if (!ensurePermission(context, mgr, device)) {
@@ -198,8 +237,8 @@ class AndroidUsbCdcTransport private constructor(
                         throw IOException("USB permission was denied for the ESP32-S3 bootloader")
                     }
                 } else {
-                    // Re-check whatever device is present (it may already respond to SYNC).
-                    device = pickBestDevice(mgr)
+                    // Re-check whatever supported device is present (it may already respond to SYNC).
+                    device = pickSupportedDevice(mgr, preferredDeviceName)
                         ?: throw IOException(
                             "Reader disconnected while entering bootloader. Keep it awake and try again."
                         )
@@ -216,14 +255,16 @@ class AndroidUsbCdcTransport private constructor(
             }
         }
 
-        private fun pickBestDevice(mgr: UsbManager): UsbDevice? =
-            mgr.deviceList.values
-                .filter { hasCdcAcmInterfaces(it) }
-                .sortedWith(
-                    compareByDescending<UsbDevice> { it.vendorId == ESPRESSIF_VID && it.productId == ESP32_S3_USB_JTAG_PID }
-                        .thenByDescending { it.vendorId == ESPRESSIF_VID }
-                )
+        private fun pickSupportedDevice(mgr: UsbManager, preferredDeviceName: String? = null): UsbDevice? {
+            val supported = mgr.deviceList.values
+                .filter { isSupportedReader(it.vendorId, it.productId, hasCdcAcmInterfaces(it)) }
+            if (preferredDeviceName != null) {
+                supported.firstOrNull { it.deviceName == preferredDeviceName }?.let { return it }
+            }
+            return supported
+                .sortedByDescending { it.productId == ESP32_S3_USB_JTAG_PID }
                 .firstOrNull()
+        }
 
         private suspend fun waitForRomDevice(mgr: UsbManager, timeoutMs: Long): UsbDevice? {
             val deadline = System.currentTimeMillis() + timeoutMs
