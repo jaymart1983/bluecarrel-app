@@ -427,6 +427,8 @@ data class UiState(
     val usbFlashStatus: String? = null,
     /** True when [usbFlashStatus] describes a failure. */
     val usbFlashError: Boolean = false,
+    /** True while handing off Bluetooth pairing to the reader over USB-C. */
+    val usbPairingInProgress: Boolean = false,
 
     /**
      * The newest published build of THIS APP, as the last check saw it. Restored
@@ -5622,8 +5624,15 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         outcome.fold(
             onSuccess = {
                 val kindLabel = if (validated.kind == EspImageKind.FULL_IMAGE) "full image" else "app image"
-                val done = "Flashed $label ($kindLabel) and verified via MD5. " +
-                    "The reader is rebooting — pair from Settings once it wakes."
+                val shouldAutoPair = BlePermissions.granted(getApplication()) &&
+                    (validated.kind == EspImageKind.FULL_IMAGE || !_state.value.hasStoredPairing)
+                val done = if (shouldAutoPair) {
+                    "Flashed $label ($kindLabel) and verified via MD5. " +
+                        "Waiting for reboot to start Bluetooth pairing over USB-C…"
+                } else {
+                    "Flashed $label ($kindLabel) and verified via MD5. " +
+                        "The reader is rebooting — pair from Settings once it wakes."
+                }
                 _state.update {
                     it.copy(
                         usbFlashProgress = null,
@@ -5632,11 +5641,113 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                         message = "Flashed $label over USB-C",
                     )
                 }
+                if (shouldAutoPair) {
+                    pairOverUsb(
+                        waitForReboot = true,
+                        clearExistingPairing = validated.kind == EspImageKind.FULL_IMAGE,
+                        fallbackNote = "Flashed $label ($kindLabel) and verified via MD5. " +
+                            "Pair from Settings once the reader wakes.",
+                    )
+                }
             },
             onFailure = { e ->
                 setUsbFlashError("USB flash failed: ${e.message ?: "unknown error"}")
             },
         )
+    }
+
+    /**
+     * Triggers USB-assisted Bluetooth pairing (`CMD:USB_PAIR` over USB-C serial):
+     * the reader opens its pairing screen automatically and hands back its exact BLE MAC,
+     * so this app skips BLE discovery and connects straight to the reader for passkey bonding.
+     */
+    fun pairOverUsb(
+        waitForReboot: Boolean = false,
+        clearExistingPairing: Boolean = false,
+        fallbackNote: String? = null,
+    ) = viewModelScope.launch {
+        if (_state.value.usbFlashProgress != null || _state.value.usbPairingInProgress) return@launch
+        if (!linkPreflight()) {
+            val preflightReason = _state.value.link.reason ?: "Bluetooth is unavailable"
+            _state.update {
+                it.copy(
+                    usbFlashStatus = fallbackNote ?: "Cannot pair over USB-C: $preflightReason",
+                    usbFlashError = fallbackNote == null,
+                    message = if (fallbackNote == null) preflightReason else it.message,
+                )
+            }
+            return@launch
+        }
+        if (!clearExistingPairing && pairingStore.load() != null) {
+            _state.update { it.copy(message = "Forget the current pairing first") }
+            return@launch
+        }
+        val preferredName = _state.value.activeUsbReader?.deviceName
+        _state.update {
+            it.copy(
+                usbPairingInProgress = true,
+                usbFlashError = false,
+                usbFlashStatus = if (waitForReboot) {
+                    "Waiting for reader reboot to start Bluetooth pairing over USB-C…"
+                } else {
+                    "Opening Bluetooth pairing on the reader over USB-C…"
+                },
+            )
+        }
+        try {
+            if (waitForReboot) delay(2_500L)
+            val offer = AndroidUsbCdcTransport.requestUsbPairing(
+                context = getApplication(),
+                preferredDeviceName = preferredName,
+                waitForDeviceMs = if (waitForReboot) 14_000L else 4_000L,
+            ) { status ->
+                _state.update { it.copy(usbFlashStatus = status, usbFlashError = false) }
+            }
+            if (clearExistingPairing && pairingStore.load() != null) {
+                pairingStore.clear()
+                ReaderPresence.unregister(getApplication())
+                ble.disconnect()
+                _state.update {
+                    it.copy(
+                        hasStoredPairing = false,
+                        storedHostId = null,
+                        pairing = PairingState.UNPAIRED,
+                    )
+                }
+            }
+            _state.update {
+                it.copy(
+                    usbPairingInProgress = false,
+                    usbFlashStatus = "Pairing screen opened on ${offer.name} — enter the 6-digit passkey shown on the reader.",
+                    usbFlashError = false,
+                )
+            }
+            pairReader(offer.bleAddress, offer.name)
+        } catch (e: CancellationException) {
+            _state.update { it.copy(usbPairingInProgress = false) }
+            throw e
+        } catch (e: Exception) {
+            if (fallbackNote != null) {
+                // Best-effort post-flash auto-pair: e.g. user flashed stock/CrossPoint or unplugged early.
+                _state.update {
+                    it.copy(
+                        usbPairingInProgress = false,
+                        usbFlashStatus = fallbackNote,
+                        usbFlashError = false,
+                    )
+                }
+            } else {
+                val reason = "USB pairing failed: ${e.message ?: "unknown error"}"
+                _state.update {
+                    it.copy(
+                        usbPairingInProgress = false,
+                        usbFlashStatus = reason,
+                        usbFlashError = true,
+                        message = reason,
+                    )
+                }
+            }
+        }
     }
 
     private fun setUsbFlashError(reason: String) {
@@ -6428,6 +6539,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             relinkJob?.isActive == true || addingToCalibre.isNotEmpty() ||
             _state.value.transfer != null ||
             _state.value.usbFlashProgress != null ||
+            _state.value.usbPairingInProgress ||
             // The reader reboots mid-install; the watch must outlive the dropped link.
             _state.value.firmwareProgress?.phase == FirmwarePhase.INSTALLING
 
