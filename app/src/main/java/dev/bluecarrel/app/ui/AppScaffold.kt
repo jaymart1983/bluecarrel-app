@@ -2423,7 +2423,11 @@ private fun SettingsSheet(
 
                     HorizontalDivider(Modifier.padding(vertical = 6.dp))
 
-                    Text("Install over USB-C", style = MaterialTheme.typography.titleMedium)
+                    val pairedUpToDate = state.hasStoredPairing && upToDate
+                    Text(
+                        if (pairedUpToDate) "USB-C recovery & reflashing" else "Install over USB-C",
+                        style = MaterialTheme.typography.titleMedium,
+                    )
                     val usbDevice = state.activeUsbReader
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
@@ -2442,6 +2446,10 @@ private fun SettingsSheet(
                                 "USB-C connected: ${usbDevice.label}"
                             } else if (state.usbReaders.isNotEmpty()) {
                                 "Attached USB device is not a supported Xteink X4 Pro (ESP32-S3)."
+                            } else if (pairedUpToDate) {
+                                "Your reader is already up to date ($running). Plug it in over USB-C " +
+                                    "if you need to reflash to fix a bug, recover a stuck reader, or " +
+                                    "flash another ESP32-S3 .bin (such as CrossPoint or a stock backup)."
                             } else {
                                 "First-time install or recovery from this phone. Wake the X4 Pro and " +
                                     "connect it with a USB-C data cable."
@@ -2449,6 +2457,15 @@ private fun SettingsSheet(
                             style = MaterialTheme.typography.bodySmall,
                             color = if (usbDevice != null) READER_CONNECTED
                             else MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    if (pairedUpToDate && usbDevice != null) {
+                        Text(
+                            "Already up to date ($running). Only reflash over USB-C if you are " +
+                                "troubleshooting a bug, recovering a stuck reader, or switching " +
+                                "firmware.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                     }
 
@@ -2489,18 +2506,25 @@ private fun SettingsSheet(
                         )
                     }
 
-                    Button(
-                        onClick = { confirmUsbLatest = true },
-                        enabled = !usbBusy && usbDevice != null && config.effectiveUpdatesUrl.isNotBlank(),
-                        modifier = Modifier.fillMaxWidth(),
-                    ) {
-                        Text(
-                            when {
-                                usbBusy -> "Flashing over USB-C\u2026"
-                                latest != null -> "Flash ${latest.version} over USB-C"
-                                else -> "Flash latest over USB-C"
-                            }
-                        )
+                    val usbFlashButtonLabel = when {
+                        usbBusy -> "Flashing over USB-C\u2026"
+                        pairedUpToDate -> "Reflash ${latest?.version ?: "current build"} over USB-C (recovery)"
+                        latest != null -> "Flash ${latest.version} over USB-C"
+                        else -> "Flash latest over USB-C"
+                    }
+                    val usbFlashEnabled = !usbBusy && usbDevice != null && config.effectiveUpdatesUrl.isNotBlank()
+                    if (pairedUpToDate) {
+                        OutlinedButton(
+                            onClick = { confirmUsbLatest = true },
+                            enabled = usbFlashEnabled,
+                            modifier = Modifier.fillMaxWidth(),
+                        ) { Text(usbFlashButtonLabel) }
+                    } else {
+                        Button(
+                            onClick = { confirmUsbLatest = true },
+                            enabled = usbFlashEnabled,
+                            modifier = Modifier.fillMaxWidth(),
+                        ) { Text(usbFlashButtonLabel) }
                     }
                     OutlinedButton(
                         onClick = { usbBinPicker.launch(arrayOf("*/*")) },
@@ -2526,22 +2550,44 @@ private fun SettingsSheet(
                     if (confirmUsbLatest) {
                         AlertDialog(
                             onDismissRequest = { confirmUsbLatest = false },
-                            title = { Text("Flash X4 Pro over USB-C?") },
+                            title = {
+                                Text(
+                                    if (pairedUpToDate) "Reflash ${latest?.version ?: "current firmware"} over USB-C?"
+                                    else "Flash X4 Pro over USB-C?"
+                                )
+                            },
                             text = {
                                 Text(
-                                    "This downloads the full ESP32-S3 image" +
-                                        (latest?.let { " (${it.version})" } ?: "") +
-                                        " and writes it directly to the connected X4 Pro over USB-C.\n\n" +
-                                        "First-time install replaces the stock firmware. If you want a " +
-                                        "16 MB stock backup first, run esptool.py read_flash on a computer.\n\n" +
-                                        "Keep the USB-C cable plugged in until the reader reboots."
+                                    when {
+                                        pairedUpToDate ->
+                                            "Your reader is already up to date ($running). Reflashing writes a " +
+                                                "clean full copy of ${latest?.version ?: "this build"} over USB-C — " +
+                                                "useful for fixing a bug or recovering a stuck reader.\n\n" +
+                                                "Books and settings on your SD card stay intact, but a full USB " +
+                                                "reflash resets Bluetooth pairing (you will pair again after reboot).\n\n" +
+                                                "Keep the USB-C cable plugged in until the reader reboots."
+                                        state.hasStoredPairing ->
+                                            "This downloads the full ESP32-S3 image" +
+                                                (latest?.let { " (${it.version})" } ?: "") +
+                                                " and writes it directly to the connected X4 Pro over USB-C.\n\n" +
+                                                "Books and settings on your SD card stay intact, but a full USB " +
+                                                "flash resets Bluetooth pairing (you will pair again after reboot).\n\n" +
+                                                "Keep the USB-C cable plugged in until the reader reboots."
+                                        else ->
+                                            "This downloads the full ESP32-S3 image" +
+                                                (latest?.let { " (${it.version})" } ?: "") +
+                                                " and writes it directly to the connected X4 Pro over USB-C.\n\n" +
+                                                "First-time install replaces the stock firmware. If you want a " +
+                                                "16 MB stock backup first, run esptool.py read_flash on a computer.\n\n" +
+                                                "Keep the USB-C cable plugged in until the reader reboots."
+                                    }
                                 )
                             },
                             confirmButton = {
                                 TextButton(onClick = {
                                     confirmUsbLatest = false
                                     onFlashLatestUsb()
-                                }) { Text("Flash now") }
+                                }) { Text(if (pairedUpToDate) "Reflash now" else "Flash now") }
                             },
                             dismissButton = {
                                 TextButton(onClick = { confirmUsbLatest = false }) { Text("Cancel") }
@@ -2555,8 +2601,10 @@ private fun SettingsSheet(
                             title = { Text("Flash $name over USB-C?") },
                             text = {
                                 Text(
-                                    "Bluecarrel checks that this is a valid ESP32-S3 full or app image " +
-                                        "before erasing flash, then verifies the write with MD5.\n\n" +
+                                    "Bluecarrel checks that this is a valid ESP32-S3 full image " +
+                                        "(Bluecarrel, CrossPoint X4 Pro, or a 16 MB stock backup) or " +
+                                        "app image before erasing flash, then verifies the write with MD5.\n\n" +
+                                        "Use a full image when switching between stock and custom firmware.\n\n" +
                                         "Keep the USB-C cable plugged in until the reader reboots."
                                 )
                             },
