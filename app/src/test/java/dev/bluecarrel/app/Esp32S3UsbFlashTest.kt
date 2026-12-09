@@ -436,4 +436,27 @@ class Esp32S3UsbFlashTest {
         assertEquals("Xteink X4 Pro", x4Tiny.displayTitle)
         assertTrue(x4Rom.subtitle.contains("bootloader ready"))
     }
+
+    @Test
+    fun `parseUsbPairLine parses valid v2 offer and rejects invalid or log lines`() {
+        val parsed = AndroidUsbCdcTransport.parseUsbPairLine(
+            """USB_PAIR:{"ble_addr":"aa:bb:cc:dd:ee:ff","device_id":"112233445566","name":"My X4 Pro","protocol_version":2}"""
+        )
+        assertEquals("AA:BB:CC:DD:EE:FF", parsed?.bleAddress)
+        assertEquals("112233445566", parsed?.deviceId)
+        assertEquals("My X4 Pro", parsed?.name)
+        assertEquals(2, parsed?.protocolVersion)
+
+        assertNull(AndroidUsbCdcTransport.parseUsbPairLine("[BLE] advertising as Bluecarrel"))
+        assertNull(
+            AndroidUsbCdcTransport.parseUsbPairLine(
+                """USB_PAIR:{"ble_addr":"not-a-mac","device_id":"1122","name":"X4","protocol_version":2}"""
+            )
+        )
+        assertNull(
+            AndroidUsbCdcTransport.parseUsbPairLine(
+                """USB_PAIR:{"ble_addr":"AA:BB:CC:DD:EE:FF","device_id":"1122","name":"X4","protocol_version":1}"""
+            )
+        )
+    }
 }

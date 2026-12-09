@@ -432,6 +432,7 @@ fun AppScaffold(vm: MainViewModel) {
             onInstallFirmware = { vm.installLatestFirmware(); settingsSection = null },
             onRefreshUsbReaders = { vm.refreshUsbReaders() },
             onOpenUsbPicker = { showUsbPicker = true },
+            onPairOverUsb = { vm.pairOverUsb() },
             onFlashLatestUsb = { vm.flashLatestFirmwareOverUsb() },
             onFlashLocalUsb = { uri, name -> vm.flashLocalFirmwareOverUsb(uri, name) },
             // The sheet stays open: the download's progress, the version and the
@@ -1420,7 +1421,8 @@ private fun UsbReaderPickerDialog(
                         }
                         Text(
                             if (supportedCount > 0) {
-                                "Tap a supported reader to grant USB access and open Firmware."
+                                "Tap a supported reader to grant USB access and open Firmware " +
+                                    "(flash or pair Bluetooth over USB-C)."
                             } else {
                                 "No supported reader detected. Only the Xteink X4 Pro (ESP32-S3) " +
                                     "can be connected over USB-C."
@@ -2184,6 +2186,7 @@ private fun SettingsSheet(
     onInstallFirmware: () -> Unit,
     onRefreshUsbReaders: () -> Unit,
     onOpenUsbPicker: () -> Unit,
+    onPairOverUsb: () -> Unit,
     onFlashLatestUsb: () -> Unit,
     onFlashLocalUsb: (Uri, String) -> Unit,
     onCheckAppUpdate: () -> Unit,
@@ -2398,7 +2401,8 @@ private fun SettingsSheet(
                     // progress does not block it: the send waits for the sync, and
                     // installLatestFirmware() re-checks the reader's build before sending.
                     val newer = latest != null && (running == null || running < latest.version)
-                    val usbBusy = state.usbFlashProgress != null
+                    val usbFlashing = state.usbFlashProgress != null
+                    val usbBusy = usbFlashing || state.usbPairingInProgress
                     Button(
                         onClick = onInstallFirmware,
                         enabled = linked && newer && !upToDate && !state.readerUpdateStaged && progress == null && !usbBusy,
@@ -2497,6 +2501,10 @@ private fun SettingsSheet(
                         }
                     }
 
+                    if (state.usbPairingInProgress && !usbFlashing) {
+                        LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                    }
+
                     state.usbFlashStatus?.let { status ->
                         Text(
                             status,
@@ -2506,8 +2514,27 @@ private fun SettingsSheet(
                         )
                     }
 
+                    if (usbDevice != null && !state.hasStoredPairing) {
+                        OutlinedButton(
+                            onClick = onPairOverUsb,
+                            enabled = !usbBusy,
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Icon(
+                                BluetoothVector,
+                                contentDescription = null,
+                                modifier = Modifier.size(18.dp),
+                            )
+                            Spacer(Modifier.width(8.dp))
+                            Text(
+                                if (state.usbPairingInProgress) "Opening Bluetooth pairing\u2026"
+                                else "Pair Bluetooth via USB-C"
+                            )
+                        }
+                    }
+
                     val usbFlashButtonLabel = when {
-                        usbBusy -> "Flashing over USB-C\u2026"
+                        usbFlashing -> "Flashing over USB-C\u2026"
                         pairedUpToDate -> "Reflash ${latest?.version ?: "current build"} over USB-C (recovery)"
                         latest != null -> "Flash ${latest.version} over USB-C"
                         else -> "Flash latest over USB-C"
@@ -2563,23 +2590,24 @@ private fun SettingsSheet(
                                             "Your reader is already up to date ($running). Reflashing writes a " +
                                                 "clean full copy of ${latest?.version ?: "this build"} over USB-C — " +
                                                 "useful for fixing a bug or recovering a stuck reader.\n\n" +
-                                                "Books and settings on your SD card stay intact, but a full USB " +
-                                                "reflash resets Bluetooth pairing (you will pair again after reboot).\n\n" +
-                                                "Keep the USB-C cable plugged in until the reader reboots."
+                                                "Books and settings on your SD card stay intact, and keeping the " +
+                                                "USB-C cable plugged in after reboot automatically opens Bluetooth " +
+                                                "pairing so you only enter the 6-digit passkey."
                                         state.hasStoredPairing ->
                                             "This downloads the full ESP32-S3 image" +
                                                 (latest?.let { " (${it.version})" } ?: "") +
                                                 " and writes it directly to the connected X4 Pro over USB-C.\n\n" +
-                                                "Books and settings on your SD card stay intact, but a full USB " +
-                                                "flash resets Bluetooth pairing (you will pair again after reboot).\n\n" +
-                                                "Keep the USB-C cable plugged in until the reader reboots."
+                                                "Books and settings on your SD card stay intact. Keep the USB-C " +
+                                                "cable plugged in after reboot to automatically start Bluetooth " +
+                                                "pairing — you will only enter the 6-digit passkey."
                                         else ->
                                             "This downloads the full ESP32-S3 image" +
                                                 (latest?.let { " (${it.version})" } ?: "") +
                                                 " and writes it directly to the connected X4 Pro over USB-C.\n\n" +
                                                 "First-time install replaces the stock firmware. If you want a " +
                                                 "16 MB stock backup first, run esptool.py read_flash on a computer.\n\n" +
-                                                "Keep the USB-C cable plugged in until the reader reboots."
+                                                "Keep the USB-C cable plugged in after reboot to automatically " +
+                                                "start Bluetooth pairing."
                                     }
                                 )
                             },

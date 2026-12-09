@@ -160,6 +160,119 @@ class AndroidUsbCdcTransport private constructor(
         fun isSupportedReader(vendorId: Int, productId: Int, hasCdcAcm: Boolean): Boolean =
             hasCdcAcm && vendorId == ESPRESSIF_VID && productId >= 0
 
+        /** Parsed response to a `CMD:USB_PAIR` handoff over the reader's USB-Serial/JTAG console. */
+        data class UsbPairOffer(
+            val bleAddress: String,
+            val deviceId: String,
+            val name: String,
+            val protocolVersion: Int,
+        )
+
+        private val BLE_MAC_RE = Regex("^[0-9A-F]{2}(:[0-9A-F]{2}){5}$")
+
+        /**
+         * Parses a single `USB_PAIR:{...}` line emitted by Bluecarrel firmware on USB serial,
+         * or returns null for unrelated log lines or invalid/pre-v2 payloads.
+         */
+        fun parseUsbPairLine(line: String): UsbPairOffer? {
+            val trimmed = line.trim()
+            if (!trimmed.startsWith("USB_PAIR:")) return null
+            val jsonText = trimmed.removePrefix("USB_PAIR:").trim()
+            val obj = runCatching { org.json.JSONObject(jsonText) }.getOrNull() ?: return null
+            val addr = obj.optString("ble_addr", "").trim().uppercase(java.util.Locale.US)
+            if (!BLE_MAC_RE.matches(addr)) return null
+            val proto = obj.optInt("protocol_version", 0)
+            if (proto < 2) return null
+            val deviceId = obj.optString("device_id", "").trim()
+            val name = obj.optString("name", "").trim().ifBlank { "Bluecarrel" }
+            return UsbPairOffer(
+                bleAddress = addr,
+                deviceId = deviceId,
+                name = name,
+                protocolVersion = proto,
+            )
+        }
+
+        /**
+         * Sends `CMD:USB_PAIR` to a running Bluecarrel reader over USB-C serial so the reader
+         * opens its pairing window and returns its public BLE MAC address without scanning.
+         */
+        suspend fun requestUsbPairing(
+            context: Context,
+            preferredDeviceName: String? = null,
+            waitForDeviceMs: Long = 12_000L,
+            onStatus: (String) -> Unit = {},
+        ): UsbPairOffer {
+            val mgr = context.getSystemService(Context.USB_SERVICE) as? UsbManager
+                ?: throw IOException("This phone does not support USB Host (OTG)")
+
+            onStatus("Waiting for reader on USB-C…")
+            val deviceDeadline = System.currentTimeMillis() + waitForDeviceMs
+            var device: UsbDevice? = null
+            while (System.currentTimeMillis() < deviceDeadline) {
+                device = pickSupportedDevice(mgr, preferredDeviceName)
+                if (device != null) break
+                delay(250)
+            }
+            val target = device ?: throw IOException(
+                "No supported X4 Pro found on USB-C. Keep the reader awake and plugged in."
+            )
+            if (!ensurePermission(context, mgr, target)) {
+                throw IOException("USB permission was denied")
+            }
+
+            onStatus("Opening Bluetooth pairing on the reader…")
+            return withContext(Dispatchers.IO) {
+                openRaw(mgr, target).use { transport ->
+                    transport.setBaudRate(115200)
+                    // Assert DTR with RTS deasserted: keeps ESP32-S3 out of reset while
+                    // signaling an active host terminal to HWCDC / TinyUSB CDC.
+                    transport.setDtrRts(dtr = true, rts = false)
+                    try {
+                        transport.sleepMs(150)
+                        transport.drainInput(200)
+
+                        val cmd = "CMD:USB_PAIR\n".toByteArray(Charsets.UTF_8)
+                        val lineBuf = StringBuilder()
+                        val deadline = System.currentTimeMillis() + 10_000L
+                        var lastSendAt = 0L
+                        var lastErr: String? = null
+
+                        while (System.currentTimeMillis() < deadline) {
+                            val now = System.currentTimeMillis()
+                            if (now - lastSendAt >= 1_200L) {
+                                transport.write(cmd, 1000)
+                                lastSendAt = now
+                            }
+                            val chunk = transport.read(512, 200)
+                            if (chunk.isNotEmpty()) {
+                                lineBuf.append(String(chunk, Charsets.UTF_8))
+                                while (true) {
+                                    val nl = lineBuf.indexOf('\n')
+                                    if (nl < 0) break
+                                    val line = lineBuf.substring(0, nl).trim()
+                                    lineBuf.delete(0, nl + 1)
+                                    parseUsbPairLine(line)?.let { return@use it }
+                                    if (line.startsWith("USB_PAIR_ERR:")) {
+                                        lastErr = line.removePrefix("USB_PAIR_ERR:").trim()
+                                    }
+                                }
+                                if (lineBuf.length > 4096) {
+                                    lineBuf.delete(0, lineBuf.length - 1024)
+                                }
+                            }
+                        }
+                        throw IOException(
+                            lastErr?.let { "Reader could not open Bluetooth pairing ($it)" }
+                                ?: "Reader did not respond to USB pairing (requires Bluecarrel firmware 20261209+)"
+                        )
+                    } finally {
+                        runCatching { transport.setDtrRts(dtr = false, rts = false) }
+                    }
+                }
+            }
+        }
+
         /** Lists connected USB devices that expose a CDC-ACM interface (supported Espressif first). */
         fun findCandidateReaders(context: Context): List<UsbReaderInfo> {
             val mgr = context.getSystemService(Context.USB_SERVICE) as? UsbManager ?: return emptyList()
