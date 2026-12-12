@@ -329,28 +329,36 @@ fun AppScaffold(vm: MainViewModel) {
             // The Library reads `state.library`, which the ViewModel builds from
             // the books directory -- not `state.rows`, which is the Store's
             // current contents and changes with every search.
-            val shown = if (state.tab == AppTab.LIBRARY) state.library else state.rows
+            val visibleTabs = buildList {
+                add(AppTab.LIBRARY)
+                add(AppTab.STORE)
+                if (state.showCarrelCastTab) add(AppTab.CARRELCAST)
+            }
+            val effectiveTab = if (state.tab in visibleTabs) state.tab else AppTab.LIBRARY
+            val shown = if (effectiveTab == AppTab.LIBRARY) state.library else state.rows
 
             Column(Modifier.fillMaxSize()) {
-                TabRow(selectedTabIndex = state.tab.ordinal) {
+                TabRow(selectedTabIndex = visibleTabs.indexOf(effectiveTab).coerceAtLeast(0)) {
                     Tab(
-                        selected = state.tab == AppTab.LIBRARY,
+                        selected = effectiveTab == AppTab.LIBRARY,
                         onClick = { vm.setTab(AppTab.LIBRARY) },
-                        text = { Text("Library" + if (shown.isNotEmpty() && state.tab == AppTab.LIBRARY) " (${shown.size})" else "") },
+                        text = { Text("Library" + if (shown.isNotEmpty() && effectiveTab == AppTab.LIBRARY) " (${shown.size})" else "") },
                     )
                     Tab(
-                        selected = state.tab == AppTab.STORE,
+                        selected = effectiveTab == AppTab.STORE,
                         onClick = { vm.setTab(AppTab.STORE) },
                         text = { Text("Store") },
                     )
-                    Tab(
-                        selected = state.tab == AppTab.REMOTE,
-                        onClick = { vm.setTab(AppTab.REMOTE) },
-                        text = { Text("Remote") },
-                    )
+                    if (state.showCarrelCastTab) {
+                        Tab(
+                            selected = effectiveTab == AppTab.CARRELCAST,
+                            onClick = { vm.setTab(AppTab.CARRELCAST) },
+                            text = { Text("CarrelCast") },
+                        )
+                    }
                 }
 
-                if (state.tab == AppTab.STORE) {
+                if (effectiveTab == AppTab.STORE) {
                     StoreSourceBar(
                         cwaConfigured = state.config.serverConfigured,
                         sources = state.bookSources,
@@ -381,13 +389,13 @@ fun AppScaffold(vm: MainViewModel) {
                     }
                 }
 
-            if (state.tab == AppTab.REMOTE) {
+            if (effectiveTab == AppTab.CARRELCAST) {
                 RemoteReaderScreen(
                     vm = vm,
                     state = state,
                     onOpenSettings = { settingsSection = SettingsSection.SOURCES },
                 )
-            } else if (state.tab == AppTab.STORE && state.activeStoreSourceId != "cwa") {
+            } else if (effectiveTab == AppTab.STORE && state.activeStoreSourceId != "cwa") {
                 val cachedNames = remember(state.library) { state.library.map { it.book.filename }.toSet() }
                 ExternalStorePane(
                     state = state,
@@ -412,7 +420,7 @@ fun AppScaffold(vm: MainViewModel) {
             if (shown.isEmpty() && !state.loading && !state.searching) {
                 // Scrollable, or a pull on an empty list has nothing to drag.
                 Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
-                    if (state.tab == AppTab.LIBRARY) {
+                    if (effectiveTab == AppTab.LIBRARY) {
                         EmptyLibraryHint(onBrowse = { vm.setTab(AppTab.STORE) })
                     } else {
                         EmptyHint()
@@ -429,8 +437,8 @@ fun AppScaffold(vm: MainViewModel) {
                             readingNow = state.readerOpenBook != null && state.readerOpenBook == row.book.filename,
                             // Only in the Store. In the Library every row is on
                             // the shelf, so tinting them all would say nothing.
-                            onShelf = state.tab == AppTab.STORE && row.cached,
-                            onReader = state.tab == AppTab.STORE && !row.cached &&
+                            onShelf = effectiveTab == AppTab.STORE && row.cached,
+                            onReader = effectiveTab == AppTab.STORE && !row.cached &&
                                 row.book.filename in state.readerBookNames,
                             busy = row.book.id in state.busyBookIds,
                             removing = row.book.id in state.removingBookIds,

@@ -468,68 +468,44 @@ class RemoteReaderTest {
     }
 
     @Test
-    fun phoneCastFrameProcessor_aspectFitCropAndSharpWhiteClip1Bit() {
-        // 1080x2400 phone display with 110px status bar and 188px nav bar -> 1080x2102 cropped -> 411x800 centered in 480x800.
-        val layout = dev.bluecarrel.app.cast.PhoneCastFrameProcessor.computeAspectFit(
-            srcWidth = 1080,
-            srcHeight = 2400,
-            topInsetPx = 110,
-            bottomInsetPx = 188,
-            targetWidth = 480,
-            targetHeight = 800,
+    fun carrelCastTab_isConditionalOnBookSourceOrLegacyUrl() {
+        // Default state: no CarrelCast source and blank legacy URL -> tab hidden.
+        val defaultState = UiState()
+        assertFalse(defaultState.showCarrelCastTab)
+        assertEquals(listOf(AppTab.LIBRARY, AppTab.STORE, AppTab.CARRELCAST), AppTab.entries)
+
+        // Adding a non-CarrelCast OPDS source does not show the CarrelCast tab.
+        val opdsOnly = UiState(
+            bookSources = listOf(
+                dev.bluecarrel.app.data.BookSourceConfig(
+                    id = "opds1",
+                    name = "Standard Ebooks",
+                    type = dev.bluecarrel.app.data.BookSourceType.OPDS,
+                    url = "https://standardebooks.org/feeds/opds",
+                )
+            )
         )
-        assertEquals(110, layout.cropTop)
-        assertEquals(2102, layout.cropHeight)
-        assertEquals(411, layout.dstWidth)
-        assertEquals(800, layout.dstHeight)
-        assertEquals(34, layout.dstLeft)
-        assertEquals(0, layout.dstTop)
+        assertFalse(opdsOnly.showCarrelCastTab)
 
-        // Build a synthetic 108x240 screen (1:10 scale of 1080x2400):
-        // top 11px status bar = pure black, bottom 19px nav bar = pure black,
-        // middle content = dark text (rgb 100,100,100 -> luma 100 < 215 -> black) on near-white paper (rgb 220,220,220 -> luma 220 >= 215 -> white).
-        val sw = 108
-        val sh = 240
-        val src = IntArray(sw * sh) { idx ->
-            val y = idx / sw
-            val x = idx % sw
-            when {
-                y < 11 || y >= sh - 19 -> 0xFF000000.toInt() // system bars (must be cropped out!)
-                x in 40..68 && y in 100..140 -> 0xFF646464.toInt() // dark text box (luma 100 < 215 -> black)
-                else -> 0xFFDCDCDC.toInt() // soft gray/white paper (luma 220 >= 215 -> white-clipped!)
-            }
-        }
-
-        val packed = dev.bluecarrel.app.cast.PhoneCastFrameProcessor.cropAspectFitAndThresholdArgb(
-            srcArgb = src,
-            srcWidth = sw,
-            srcHeight = sh,
-            topInsetPx = 11,
-            bottomInsetPx = 19,
+        // Adding a CarrelCast book source shows the CarrelCast tab.
+        val withCarrelCastSource = UiState(
+            bookSources = listOf(
+                dev.bluecarrel.app.data.BookSourceConfig(
+                    id = "cc1",
+                    name = "Home CarrelCast",
+                    type = dev.bluecarrel.app.data.BookSourceType.CARRELCAST,
+                    url = "http://unraid.falcon-neon.ts.net:8780",
+                )
+            )
         )
-        assertEquals(48_000, packed.size)
+        assertTrue(withCarrelCastSource.showCarrelCastTab)
+        assertTrue(withCarrelCastSource.effectiveRemoteReaderConfigured)
 
-        fun isWhiteBit(x: Int, y: Int): Boolean {
-            val b = packed[y * 60 + (x shr 3)].toInt()
-            return (b and (0x80 ushr (x and 7))) != 0
-        }
-
-        // Left & right white margins (outside 411px centered region) are crisp white (bit = 1).
-        assertTrue(isWhiteBit(0, 0))
-        assertTrue(isWhiteBit(10, 400))
-        assertTrue(isWhiteBit(479, 400))
-
-        // Top & bottom edges of cropped region must be white (black system bars were cropped out).
-        assertTrue(isWhiteBit(240, 0))
-        assertTrue(isWhiteBit(240, 799))
-
-        // Center dark text box must be crisp black (bit = 0).
-        assertFalse(isWhiteBit(240, 400))
-
-        // Verify 1-bit BMP encoding matches expected 62 + 48000 bytes and BM header.
-        val bmp = dev.bluecarrel.app.cast.PhoneCastFrameProcessor.packed1BitToBmpBytes(packed)
-        assertEquals(62 + 48_000, bmp.size)
-        assertEquals('B'.code.toByte(), bmp[0])
-        assertEquals('M'.code.toByte(), bmp[1])
+        // Legacy Settings URL also shows the CarrelCast tab.
+        val withLegacyUrl = UiState(
+            config = Config(remoteReaderUrl = "http://unraid.falcon-neon.ts.net:8780"),
+        )
+        assertTrue(withLegacyUrl.showCarrelCastTab)
+        assertTrue(withLegacyUrl.effectiveRemoteReaderConfigured)
     }
 }

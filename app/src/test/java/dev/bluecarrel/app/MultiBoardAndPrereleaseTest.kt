@@ -1,10 +1,8 @@
 package dev.bluecarrel.app
 
-import dev.bluecarrel.app.cast.PhoneCastFrameProcessor
 import dev.bluecarrel.app.data.BleClient
 import dev.bluecarrel.app.data.BoardCatalog
 import dev.bluecarrel.app.data.Config
-import dev.bluecarrel.app.data.DeviceThumb
 import dev.bluecarrel.app.data.FirmwareManifest
 import dev.bluecarrel.app.data.FirmwareReleaseSource
 import dev.bluecarrel.app.data.ReaderHardwareInfo
@@ -285,63 +283,5 @@ class MultiBoardAndPrereleaseTest {
         assertEquals("x4_x3", c3Hw.canonicalBoard)
         assertEquals("Xteink X4 / X3 (ESP32-C3)", c3Hw.boardDisplayName)
         assertEquals("esp32c3", c3Hw.mcu)
-    }
-
-    // --- 4. PhoneCastFrameProcessor dynamic non-480x800 resolution ---------------
-
-    @Test
-    fun phoneCastFrameProcessor_renders540x960AndNon32AlignedBmpCleanly() {
-        val targetW = 540
-        val targetH = 960
-        // Simulate a 1080×2400 phone screenshot with 100px status bar and 120px nav bar.
-        val srcW = 1080
-        val srcH = 2400
-        val layout = PhoneCastFrameProcessor.computeAspectFit(
-            srcWidth = srcW,
-            srcHeight = srcH,
-            topInsetPx = 100,
-            bottomInsetPx = 120,
-            targetWidth = targetW,
-            targetHeight = targetH,
-        )
-        assertEquals(targetW, layout.targetWidth)
-        assertEquals(targetH, layout.targetHeight)
-        assertEquals(targetH, layout.dstHeight)
-        assertTrue("Expected centered horizontal margins on 540×960", layout.dstLeft > 0)
-        assertTrue(layout.dstWidth < targetW)
-
-        // Render a black source frame on pure white canvas at 540×960
-        val srcArgb = IntArray(srcW * srcH) { 0xFF000000.toInt() }
-        val packed = PhoneCastFrameProcessor.cropAspectFitAndThresholdArgb(
-            srcArgb = srcArgb,
-            srcWidth = srcW,
-            srcHeight = srcH,
-            topInsetPx = 100,
-            bottomInsetPx = 120,
-            targetWidth = targetW,
-            targetHeight = targetH,
-        )
-        // Stride for 540 px is (540 + 7) / 8 = 68 bytes -> 68 * 960 = 65,280 bytes
-        assertEquals(68 * 960, packed.size)
-        assertEquals(PhoneCastFrameProcessor.packedByteCount(targetW, targetH), packed.size)
-
-        // Leftmost pixel (x=0, white side margin) must be bit 1 (white)
-        assertTrue((packed[0].toInt() and 0x80) != 0)
-        // Center pixel inside black content must be bit 0 (black)
-        val centerIdx = (targetH / 2) * 68 + ((targetW / 2) shr 3)
-        val centerMask = 0x80 ushr ((targetW / 2) and 7)
-        assertEquals(0, packed[centerIdx].toInt() and centerMask)
-
-        // BMP encoding works for 540×960 AND for widths whose packed stride isn't 4-byte aligned (e.g. 400×600)
-        val bmp540 = PhoneCastFrameProcessor.packed1BitToBmpBytes(packed, targetW, targetH)
-        assertEquals('B'.code.toByte(), bmp540[0])
-        assertEquals('M'.code.toByte(), bmp540[1])
-        assertEquals(DeviceThumb.bmpBytes(targetW, targetH), bmp540.size)
-
-        val w400 = 400 // packed stride = 50, BMP 4-byte stride = 52
-        val h600 = 600
-        val packed400 = ByteArray(PhoneCastFrameProcessor.packedByteCount(w400, h600)) { 0xFF.toByte() }
-        val bmp400 = PhoneCastFrameProcessor.packed1BitToBmpBytes(packed400, w400, h600)
-        assertEquals(DeviceThumb.bmpBytes(w400, h600), bmp400.size)
     }
 }

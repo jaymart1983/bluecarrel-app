@@ -206,8 +206,8 @@ class SettingsStore(private val context: Context) {
 
     /**
      * Last known uncompressed P-256 `device_pubkey` (130 hex chars) reported by the
-     * paired reader's `about` document. Persisted so CarrelCast and Phone Cast can
-     * encrypt `.bce` books for the reader even while it is asleep.
+     * paired reader's `about` document. Persisted so CarrelCast and local EPUB
+     * encryption can build `.bce` books for the reader even while it is asleep.
      */
     val pairedDevicePubKey: Flow<String?> = context.dataStore.data.map { p ->
         p[K.pairedDevicePubKey]?.trim()?.lowercase()?.takeIf { BceEncryptor.isValidRecipientPubKeyHex(it) }
@@ -224,7 +224,7 @@ class SettingsStore(private val context: Context) {
 
     /**
      * Last known board id, screen geometry (`screen_width × screen_height`), and MCU
-     * reported by the paired reader's `about` document. Persisted so Phone Cast, CarrelCast,
+     * reported by the paired reader's `about` document. Persisted so CarrelCast
      * and firmware updates know the reader's exact hardware even while it is asleep.
      */
     val pairedReaderHardware: Flow<ReaderHardwareInfo> = context.dataStore.data.map { p ->

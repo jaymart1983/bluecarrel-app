@@ -603,7 +603,7 @@ data class DeviceStatus(
 /**
  * Hardware identity and screen geometry reported by the paired reader's BLE `about` document.
  *
- * Persisted in [SettingsStore] so Phone Cast, CarrelCast, and BLE firmware updates keep using
+ * Persisted in [SettingsStore] so CarrelCast and BLE firmware updates keep using
  * the reader's exact board and display dimensions even while the reader is asleep.
  */
 data class ReaderHardwareInfo(

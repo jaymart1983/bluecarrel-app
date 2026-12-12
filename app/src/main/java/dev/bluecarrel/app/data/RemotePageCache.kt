@@ -115,13 +115,13 @@ data class RemoteCachedJobState(
 
 /**
  * Phone-side local cache (`filesDir/remote_pages/<jobId>/`) and background pull/sync
- * coordinator for CarrelCast and Phone Cast captures.
+ * coordinator for CarrelCast captures.
  *
  * Each job directory stores:
  *  - `state.json` — durable job metadata, cached counts, BCE1 status, and reader-sent page indices
  *  - `manifest.json` — last manifest fetched from the bridge
  *  - `thumb.png` — page 0 PNG thumbnail
- *  - `book.bce` — encrypted BCE1 container (downloaded as opaque ciphertext from CarrelCast or created by Phone Cast)
+ *  - `book.bce` — encrypted BCE1 container downloaded as opaque ciphertext from CarrelCast
  *  - `pages/page_000000.1bit.zlib` — compressed 1-bit monochrome pages
  */
 class RemotePageCache(private val rootDir: File) {
@@ -390,8 +390,8 @@ class RemotePageCache(private val rootDir: File) {
     }
 
     /**
-     * Registers a locally created BCE1 book (e.g. from Phone Cast) inside `remote_pages/<jobId>/book.bce`
-     * so it appears in the cached books list and auto-uploads to a `bce_v1`-capable X4 Pro.
+     * Registers a locally created BCE1 book inside `remote_pages/<jobId>/book.bce`
+     * so it appears in the cached books list and auto-uploads to a `bce_v1`-capable reader.
      */
     suspend fun registerLocalBceBook(
         jobId: String,

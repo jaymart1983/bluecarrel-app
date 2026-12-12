@@ -17,7 +17,6 @@ import androidx.lifecycle.AndroidViewModel
 import dev.bluecarrel.app.sync.ReaderPresence
 import dev.bluecarrel.app.sync.ReaderSyncService
 import androidx.lifecycle.viewModelScope
-import dev.bluecarrel.app.cast.*
 import dev.bluecarrel.app.data.*
 import dev.bluecarrel.app.usb.*
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -57,10 +56,10 @@ import java.util.concurrent.TimeUnit
  * STORE is the whole Calibre library, searched rather than listed: a large
  * library is not something to scroll, and it is not something to mirror onto a
  * reader either. LIBRARY is what has been saved offline — the finite set the
- * reader's own library mirrors. REMOTE streams and captures pages from the
- * Unraid Remote Reader bridge.
+ * reader's own library mirrors. CARRELCAST streams and captures pages from a
+ * configured self-hosted CarrelCast server (hidden until CarrelCast is configured).
  */
-enum class AppTab { LIBRARY, STORE, REMOTE }
+enum class AppTab { LIBRARY, STORE, CARRELCAST }
 
 /** A transfer in flight, for the progress bar. BLE is slow enough to need one. */
 data class TransferProgress(
@@ -541,7 +540,7 @@ data class UiState(
     val readerDevicePubKey: String? = null,
     /** Board id, screen geometry (`screen_width × screen_height`), and MCU of the paired reader, persisted across sleep. */
     val readerHardware: ReaderHardwareInfo = ReaderHardwareInfo(),
-    /** Remote Reader / CarrelCast / Phone Cast live preview, text-sizing, and capture/cache state. */
+    /** CarrelCast live preview, text-sizing, and capture/cache state. */
     val remote: RemoteReaderUiState = RemoteReaderUiState(),
 ) {
     val connected: Boolean get() = connection == BleConnection.CONNECTED
@@ -577,6 +576,14 @@ data class UiState(
     /** All configured CarrelCast server book sources with valid URLs. */
     val carrelCastSources: List<BookSourceConfig>
         get() = bookSources.filter { it.type == BookSourceType.CARRELCAST && HttpGuard.isRemoteReaderUrl(it.url) }
+
+    /**
+     * True when the CarrelCast tab should appear in top-level navigation:
+     * at least one [BookSourceType.CARRELCAST] source exists in [bookSources] OR
+     * legacy [Config.remoteReaderUrl] is non-blank.
+     */
+    val showCarrelCastTab: Boolean
+        get() = bookSources.any { it.type == BookSourceType.CARRELCAST } || config.remoteReaderUrl.isNotBlank()
 
     /** Currently selected CarrelCast server source, or the first configured one. */
     val activeCarrelCastSource: BookSourceConfig?
@@ -652,7 +659,6 @@ data class RemoteReaderUiState(
     val jobs: List<RemoteCachedJobState> = emptyList(),
     val busy: Boolean = false,
     val sendingPreviewBmp: Boolean = false,
-    val sendingPhoneCastBmp: Boolean = false,
     val connectionTest: RemoteConnectionTest = RemoteConnectionTest(),
 ) {
     /** The active capture job, or the most recently active pulling job. */
@@ -713,7 +719,6 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         const val OWNER_APP_UPDATE = "app_update"
         const val OWNER_REMOTE_BMP = "remote_bmp"
         const val OWNER_REMOTE_BCE = "remote_bce"
-        const val OWNER_PHONE_CAST_BMP = "phone_cast_bmp"
 
         /** How much of a fetched diagnostic the panel shows, and how much of it is decoded to find it. */
         const val DIAG_TAIL_LINES = 20
@@ -1156,7 +1161,6 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             val catalogSources = sources.filter { it.type != BookSourceType.CARRELCAST }
             val defaultSourceId = if (config.serverConfigured || catalogSources.isEmpty()) "cwa" else catalogSources.first().id
             val defaultCarrelCastId = sources.firstOrNull { it.type == BookSourceType.CARRELCAST }?.id
-            PhoneCastService.setTargetDimensions(storedHardware.effectiveWidth, storedHardware.effectiveHeight)
             _state.value = _state.value.copy(
                 config = config,
                 deviceName = storedName,
@@ -1439,16 +1443,23 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         val updatesChanged = prev.updatesUrl.trim() != c.updatesUrl.trim() ||
             prev.includeTestFirmware != c.includeTestFirmware
         settings.save(c)
-        _state.value = _state.value.copy(config = c, message = "Settings saved")
+        _state.update { s ->
+            val updated = s.copy(config = c, message = "Settings saved")
+            if (updated.tab == AppTab.CARRELCAST && !updated.showCarrelCastTab) {
+                updated.copy(tab = AppTab.LIBRARY)
+            } else {
+                updated
+            }
+        }
         if (updatesChanged) {
             lastFirmwareCheckAt = 0L
             checkFirmware(readReader = false)
         }
         if (remoteChanged) {
-            if (!c.remoteReaderConfigured) {
+            if (!_state.value.effectiveRemoteReaderConfigured) {
                 stopRemoteStream(pausedForCapture = false)
                 _remoteFrame.value = null
-            } else if (_state.value.tab == AppTab.REMOTE) {
+            } else if (_state.value.tab == AppTab.CARRELCAST) {
                 refreshRemoteStatus(silent = true)
                 startRemoteStream()
             }
@@ -2248,10 +2259,6 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         runCatching { pairingStore.clear() }
         runCatching { settings.setPairedDevicePubKey(null) }
         runCatching { settings.setPairedReaderHardware(null) }
-        PhoneCastService.setTargetDimensions(
-            ReaderHardwareInfo.DEFAULT_SCREEN_WIDTH,
-            ReaderHardwareInfo.DEFAULT_SCREEN_HEIGHT,
-        )
         ReaderPresence.unregister(getApplication())
         ble.disconnect()
         invalidateReaderListing()
@@ -2887,7 +2894,10 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun setTab(tab: AppTab) {
-        _state.value = _state.value.copy(tab = tab)
+        _state.update { s ->
+            val resolved = if (tab == AppTab.CARRELCAST && !s.showCarrelCastTab) AppTab.LIBRARY else tab
+            s.copy(tab = resolved)
+        }
     }
 
     fun setQuery(q: String) {
@@ -3450,7 +3460,6 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                         selectedUsbBoardId = nextUsbBoard,
                     )
                 }
-                PhoneCastService.setTargetDimensions(mergedHw.effectiveWidth, mergedHw.effectiveHeight)
                 viewModelScope.launch { runCatching { settings.setPairedReaderHardware(mergedHw) } }
             }
         }
@@ -7217,7 +7226,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 settings.save(mirrored)
                 _state.update { it.copy(config = mirrored) }
             }
-            if (_state.value.tab == AppTab.REMOTE) {
+            if (_state.value.tab == AppTab.CARRELCAST) {
                 refreshRemoteStatus(silent = true)
                 startRemoteStream()
             }
@@ -7241,6 +7250,18 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         val updated = withContext(Dispatchers.IO) { bookSourceStore.remove(sourceId) }
         val catalogSources = updated.filter { it.type != BookSourceType.CARRELCAST }
         val remainingCarrelCast = updated.filter { it.type == BookSourceType.CARRELCAST }
+        val curCfg = _state.value.config
+        val clearedMirroredConfig = if (
+            removed?.type == BookSourceType.CARRELCAST &&
+            remainingCarrelCast.isEmpty() &&
+            curCfg.remoteReaderBase == removed.url.trim().trimEnd('/')
+        ) {
+            val cleared = curCfg.copy(remoteReaderUrl = "", remoteReaderToken = "")
+            settings.save(cleared)
+            cleared
+        } else {
+            curCfg
+        }
         _state.update { s ->
             val nextActive = if (s.activeStoreSourceId == sourceId) {
                 if (s.config.serverConfigured || catalogSources.isEmpty()) "cwa" else catalogSources.first().id
@@ -7248,7 +7269,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             val nextCarrelId = if (s.remote.activeCarrelCastSourceId == sourceId) {
                 remainingCarrelCast.firstOrNull()?.id
             } else s.remote.activeCarrelCastSourceId
-            s.copy(
+            val nextState = s.copy(
+                config = clearedMirroredConfig,
                 bookSources = updated,
                 activeStoreSourceId = nextActive,
                 remote = s.remote.copy(activeCarrelCastSourceId = nextCarrelId),
@@ -7257,12 +7279,17 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 externalNavStack = if (s.activeStoreSourceId == sourceId) emptyList() else s.externalNavStack,
                 message = "Removed book source",
             )
+            if (nextState.tab == AppTab.CARRELCAST && !nextState.showCarrelCastTab) {
+                nextState.copy(tab = AppTab.LIBRARY)
+            } else {
+                nextState
+            }
         }
         if (removed?.type == BookSourceType.CARRELCAST) {
             if (!_state.value.effectiveRemoteReaderConfigured) {
                 stopRemoteStream(pausedForCapture = false)
                 _remoteFrame.value = null
-            } else if (_state.value.tab == AppTab.REMOTE) {
+            } else if (_state.value.tab == AppTab.CARRELCAST) {
                 refreshRemoteStatus(silent = true)
                 startRemoteStream()
             }
@@ -7283,7 +7310,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 )
             )
         }
-        if (_state.value.tab == AppTab.REMOTE) {
+        if (_state.value.tab == AppTab.CARRELCAST) {
             refreshRemoteStatus(silent = true)
             startRemoteStream()
         }
@@ -7291,7 +7318,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     fun openCarrelCastSource(sourceId: String) {
         selectCarrelCastSource(sourceId)
-        setTab(AppTab.REMOTE)
+        setTab(AppTab.CARRELCAST)
     }
 
     private fun opdsClientFor(src: BookSourceConfig): GenericOpdsClient = GenericOpdsClient(
@@ -8720,117 +8747,6 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         flushRemoteReaderQueue()
     }
 
-    // --------------------------------------------------------- Phone Cast (local apps)
-
-    fun capturePhoneCastSingleFrame(targetPackage: String, direction: Int = 0) = viewModelScope.launch {
-        val svc = PhoneCastService.instance
-        if (svc == null) {
-            _state.update { it.copy(message = "Enable Screen Capture in Phone Cast first") }
-            return@launch
-        }
-        val s = _state.value
-        val packed = svc.turnPageAndCapture(
-            targetPackage = targetPackage,
-            direction = direction,
-            targetWidth = s.readerScreenWidth,
-            targetHeight = s.readerScreenHeight,
-        )
-        if (packed == null) {
-            val err = PhoneCastService.state.value.error
-            if (!err.isNullOrBlank()) _state.update { it.copy(message = err) }
-        }
-    }
-
-    fun sendPhoneCastFrameAsBmp() = viewModelScope.launch {
-        val s = _state.value
-        if (!s.canSendPreviewBmp) {
-            _state.update { it.copy(message = "Connect an authorized reader first") }
-            return@launch
-        }
-        val packed = PhoneCastService.latestPacked1Bit.value
-        if (packed == null) {
-            _state.update { it.copy(message = "Capture a Phone Cast frame first") }
-            return@launch
-        }
-        val (frameW, frameH) = PhoneCastService.latestPackedDimensions.value
-        _state.update { it.copy(remote = it.remote.copy(sendingPhoneCastBmp = true)) }
-        try {
-            val bmpBytes = withContext(Dispatchers.Default) {
-                PhoneCastFrameProcessor.packed1BitToBmpBytes(packed, width = frameW, height = frameH)
-            }
-            val label = "Sending Phone Cast BMP"
-            val rate = RateMeter()
-            val gate = ProgressGate()
-            showTransfer(TransferProgress(label, 0, bmpBytes.size.toLong(), owner = OWNER_PHONE_CAST_BMP))
-            ble.uploadBytes(
-                data = bmpBytes,
-                kind = "bmp",
-                name = "phone_cast.bmp",
-            ) { sent, total ->
-                val kbps = rate.kbps(sent)
-                if (gate.due(sent, total)) {
-                    showTransfer(TransferProgress(label, sent, total, kbps, owner = OWNER_PHONE_CAST_BMP))
-                }
-            }
-            endTransfer(OWNER_PHONE_CAST_BMP) {
-                it.copy(message = "Sent Phone Cast frame to reader (/Pictures/phone_cast.bmp)")
-            }
-        } catch (e: Exception) {
-            endTransfer(OWNER_PHONE_CAST_BMP) { it.copy(message = "Send Phone Cast BMP failed: ${e.message}") }
-        } finally {
-            _state.update { it.copy(remote = it.remote.copy(sendingPhoneCastBmp = false)) }
-        }
-    }
-
-    fun startPhoneCastBatchCapture(
-        targetPackage: String,
-        title: String,
-        maxPages: Int = 200,
-        paceMs: Long = 1_200L,
-        useCurtain: Boolean = true,
-    ) {
-        val svc = PhoneCastService.instance
-        if (svc == null) {
-            _state.update { it.copy(message = "Enable Screen Capture in Phone Cast first") }
-            return
-        }
-        val s = _state.value
-        val pubKey = s.readerDevicePubKey ?: ble.devicePubKey
-        if (pubKey.isNullOrBlank() || !BceEncryptor.isValidRecipientPubKeyHex(pubKey)) {
-            _state.update { it.copy(message = "Connect your paired reader once so its BCE1 device key is saved") }
-            return
-        }
-        svc.startBatchCaptureToBce(
-            targetPackage = targetPackage,
-            title = title,
-            recipientPubKeyHex = pubKey,
-            maxPages = maxPages,
-            paceMs = paceMs,
-            useCurtain = useCurtain,
-            targetWidth = s.readerScreenWidth,
-            targetHeight = s.readerScreenHeight,
-            onComplete = { result ->
-                remotePageCache.registerLocalBceBook(
-                    jobId = result.jobId,
-                    title = result.title,
-                    width = result.width,
-                    height = result.height,
-                    pageCount = result.pageCount,
-                    bceBytes = result.bceBytes,
-                    thumbnailPng = result.thumbnailPng,
-                )
-                _state.update {
-                    it.copy(message = "Encrypted \"${result.title}\" (${result.pageCount} pages) into .bce")
-                }
-                flushRemoteReaderQueue()
-            },
-        )
-    }
-
-    fun stopPhoneCastBatchCapture() {
-        PhoneCastService.instance?.stopBatchCapture()
-    }
-
     fun pauseRemoteCapture(jobId: String) = viewModelScope.launch {
         val client = remoteClientOrNull()
         if (client != null) {
@@ -8931,11 +8847,13 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 return@launch
             }
             val disp = _state.value.remote.display
+            val targetW = (if (s.readerHardware.hasGeometry) s.readerScreenWidth else disp.width).coerceIn(240, 1200)
+            val targetH = (if (s.readerHardware.hasGeometry) s.readerScreenHeight else disp.height).coerceIn(240, 1600)
             val bmpBytes = withContext(Dispatchers.Default) {
                 DeviceThumb.render(
                     src = frame,
-                    width = disp.width.coerceIn(240, 1200),
-                    height = disp.height.coerceIn(240, 1600),
+                    width = targetW,
+                    height = targetH,
                 )
             }
             val label = "Sending preview BMP"

@@ -38,10 +38,6 @@
         android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE"
         tools:targetApi="34" />
     <uses-permission
-        android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION"
-        tools:targetApi="34" />
-    <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
-    <uses-permission
         android:name="android.permission.POST_NOTIFICATIONS"
         tools:targetApi="33" />
 
@@ -68,18 +64,12 @@
          the package manager rather than answered by looking for a hardcoded
          package name — there are several KOReader builds and plenty of other
          capable readers. Without this declaration queryIntentActivities() sees
-         nothing outside our own app and the button would never light up.
-
-         Phone Cast also queries the three standard local reading apps so the
-         user can see which ones are installed and reopen them on page turn. -->
+         nothing outside our own app and the button would never light up. -->
     <queries>
         <intent>
             <action android:name="android.intent.action.VIEW" />
             <data android:mimeType="application/epub+zip" />
         </intent>
-        <package android:name="com.amazon.kindle" />
-        <package android:name="com.kobobooks.android" />
-        <package android:name="com.overdrive.mobile.android.libby" />
     </queries>
 
     <application
@@ -168,25 +158,6 @@
             android:name=".sync.ReaderSyncService"
             android:exported="false"
             android:foregroundServiceType="connectedDevice" />
-
-        <!-- Local Phone Cast: MediaProjection capture + OLED blackout curtain + BCE1 packing. -->
-        <service
-            android:name=".cast.PhoneCastService"
-            android:exported="false"
-            android:foregroundServiceType="mediaProjection" />
-
-        <!-- Local Phone Cast: gesture page turns and foreground reading-app detection. -->
-        <service
-            android:name=".cast.PhoneCastAccessibilityService"
-            android:exported="false"
-            android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
-            <intent-filter>
-                <action android:name="android.accessibilityservice.AccessibilityService" />
-            </intent-filter>
-            <meta-data
-                android:name="android.accessibilityservice"
-                android:resource="@xml/cast_accessibility_config" />
-        </service>
 
         <!-- Delivered by the Bluetooth stack through a PendingIntent scan when
              the reader advertises, whether or not this app is running. -->

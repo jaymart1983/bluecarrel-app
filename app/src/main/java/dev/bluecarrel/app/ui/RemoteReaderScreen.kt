@@ -1,14 +1,7 @@
 package dev.bluecarrel.app.ui
 
-import android.app.Activity
-import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
-import android.media.projection.MediaProjectionManager
-import android.net.Uri
-import android.provider.Settings
-import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -44,23 +37,16 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.lifecycle.Lifecycle
-import androidx.lifecycle.LifecycleEventObserver
-import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.bluecarrel.app.MainViewModel
 import dev.bluecarrel.app.RemoteStreamState
 import dev.bluecarrel.app.UiState
-import dev.bluecarrel.app.cast.LocalReadingApp
-import dev.bluecarrel.app.cast.PhoneCastAccessibilityService
-import dev.bluecarrel.app.cast.PhoneCastService
 import dev.bluecarrel.app.data.RemoteAppEntry
 import dev.bluecarrel.app.data.RemoteCachedJobState
 import dev.bluecarrel.app.data.RemoteDisplayConfig
@@ -77,18 +63,11 @@ private val STATUS_GREEN = Color(0xFF2E7D32)
 private val STATUS_AMBER = Color(0xFFEF6C00)
 private val EINK_PAPER = Color(0xFFF6F5F0)
 
-private enum class RemoteSubTab(val label: String) {
-    CARRELCAST("CarrelCast Server"),
-    PHONE_CAST("Phone Cast (Local Apps)"),
-}
-
 /**
- * Remote & Cast surface:
- *  - **CarrelCast Server**: live touch-interactive preview of a self-hosted CarrelCast server,
- *    e-ink 1-bit preview toggle, live text-size/DPI/profile controls, and encrypted BCE1 `.bce`
- *    capture + phone cache + BLE auto-sync.
- *  - **Phone Cast (Local Apps)**: casts Kindle / Kobo / Libby installed right on this phone
- *    using MediaProjection + AccessibilityService + OLED Black Curtain into live BMP or `.bce` books.
+ * CarrelCast remote admin & preview surface:
+ * live touch-interactive preview of a self-hosted CarrelCast server, e-ink 1-bit preview toggle,
+ * live text-size/DPI/Paired-Reader display profile controls, keyboard & app switcher, and
+ * device-bound encrypted BCE1 `.bce` capture + phone cache + BLE auto-sync.
  */
 @Composable
 fun RemoteReaderScreen(
@@ -100,28 +79,22 @@ fun RemoteReaderScreen(
     val configured = state.effectiveRemoteReaderConfigured
     val frame by vm.remoteFrame.collectAsStateWithLifecycle()
 
-    var subTab by remember { mutableStateOf(RemoteSubTab.CARRELCAST) }
     var showKeyboardDialog by remember { mutableStateOf(false) }
     var showCaptureDialog by remember { mutableStateOf(false) }
     var confirmDeleteJob by remember { mutableStateOf<RemoteCachedJobState?>(null) }
 
-    // Connect stream while CarrelCast sub-tab is active; disconnect cleanly when switching away.
+    // Connect stream while the CarrelCast tab is active; disconnect cleanly when leaving.
     // Background page pulls remain alive in MainViewModel.
     DisposableEffect(
-        subTab,
         configured,
         state.effectiveRemoteReaderUrl,
         state.effectiveRemoteReaderToken,
     ) {
-        if (subTab == RemoteSubTab.CARRELCAST && configured) {
+        if (configured) {
             vm.refreshRemoteStatus(silent = true)
             if (remote.streamState != RemoteStreamState.PAUSED_FOR_CAPTURE) {
                 vm.startRemoteStream()
             }
-        } else if (subTab != RemoteSubTab.CARRELCAST &&
-            remote.streamState != RemoteStreamState.PAUSED_FOR_CAPTURE
-        ) {
-            vm.stopRemoteStream(pausedForCapture = false)
         }
         onDispose {
             if (state.remote.streamState != RemoteStreamState.PAUSED_FOR_CAPTURE) {
@@ -138,172 +111,153 @@ fun RemoteReaderScreen(
             .padding(horizontal = 12.dp, vertical = 10.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        // Mode switcher: CarrelCast Server vs Phone Cast (Local Apps)
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            for (tab in RemoteSubTab.entries) {
-                FilterChip(
-                    selected = subTab == tab,
-                    onClick = { subTab = tab },
-                    label = { Text(tab.label, maxLines = 1, overflow = TextOverflow.Ellipsis) },
-                    modifier = Modifier.weight(1f),
-                )
-            }
-        }
-
-        if (subTab == RemoteSubTab.PHONE_CAST) {
-            PhoneCastLocalSection(vm = vm, state = state)
-        } else {
-            // Optional multi-server CarrelCast switcher when > 1 CarrelCast sources exist.
-            if (state.carrelCastSources.size > 1) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    val activeId = state.activeCarrelCastSource?.id
-                    for (src in state.carrelCastSources) {
-                        FilterChip(
-                            selected = src.id == activeId,
-                            onClick = { vm.selectCarrelCastSource(src.id) },
-                            label = { Text(src.name) },
-                        )
-                    }
-                }
-            }
-
-            if (!configured) {
-                RemoteUnconfiguredCard(onOpenSettings = onOpenSettings)
-            } else {
-                // 1. Connection & ADB status bar
-                RemoteStatusStrip(
-                    streamState = remote.streamState,
-                    adbConnected = remote.adbConnected,
-                    serverMode = remote.serverMode,
-                    streamError = remote.streamError,
-                    busy = remote.busy,
-                    onRefresh = { vm.refreshRemoteStatus() },
-                    onOpenSettings = onOpenSettings,
-                )
-
-                // 2. Live aspect-ratio-locked viewport with touch pass-through
-                RemotePreviewViewport(
-                    frame = frame,
-                    display = remote.display,
-                    streamState = remote.streamState,
-                    preview1Bit = remote.preview1Bit,
-                    onInput = { vm.sendRemoteInput(it) },
-                    onResumePreview = { vm.startRemoteStream() },
-                )
-
-                // 3. Preview utility row: 1-bit e-ink toggle, Send BMP frame, Reconnect
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
+        // Optional multi-server CarrelCast switcher when > 1 CarrelCast sources exist.
+        if (state.carrelCastSources.size > 1) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                val activeId = state.activeCarrelCastSource?.id
+                for (src in state.carrelCastSources) {
                     FilterChip(
-                        selected = remote.preview1Bit,
-                        onClick = { vm.setRemotePreview1Bit(!remote.preview1Bit) },
-                        label = { Text("E-Ink 1-Bit") },
-                        leadingIcon = if (remote.preview1Bit) {
-                            { Icon(Icons.Default.Check, contentDescription = null, modifier = Modifier.size(16.dp)) }
-                        } else null,
-                    )
-                    if (state.canSendPreviewBmp) {
-                        OutlinedButton(
-                            onClick = { vm.sendCurrentRemoteFrameAsBmp() },
-                            enabled = !remote.sendingPreviewBmp && frame != null,
-                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
-                        ) {
-                            if (remote.sendingPreviewBmp) {
-                                CircularProgressIndicator(Modifier.size(14.dp), strokeWidth = 2.dp)
-                                Spacer(Modifier.width(6.dp))
-                            }
-                            Text("Send frame BMP")
-                        }
-                    }
-                    if (remote.streamState == RemoteStreamState.ERROR ||
-                        remote.streamState == RemoteStreamState.DISCONNECTED ||
-                        remote.streamState == RemoteStreamState.PAUSED_FOR_CAPTURE
-                    ) {
-                        OutlinedButton(
-                            onClick = { vm.startRemoteStream() },
-                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
-                        ) {
-                            Icon(Icons.Default.PlayArrow, contentDescription = null, modifier = Modifier.size(16.dp))
-                            Spacer(Modifier.width(4.dp))
-                            Text(if (remote.streamState == RemoteStreamState.PAUSED_FOR_CAPTURE) "Preview again" else "Reconnect")
-                        }
-                    }
-                }
-
-                // 4. Quick Action Strip: dynamic server apps (Kindle, Kobo, Libby, Aurora, …), Home, Back, Keyboard
-                RemoteQuickActionStrip(
-                    apps = remote.apps,
-                    onLaunch = { pkg -> vm.sendRemoteInput(RemoteInput.Launch(pkg)) },
-                    onHome = { vm.sendRemoteInput(RemoteInput.Key(RemoteReaderProtocol.KEYCODE_HOME)) },
-                    onBack = { vm.sendRemoteInput(RemoteInput.Key(RemoteReaderProtocol.KEYCODE_BACK)) },
-                    onKeyboard = { showKeyboardDialog = true },
-                )
-
-                // 5. Text Sizing, Density (DPI) & Reader Profile Controls
-                TextSizingControlsCard(
-                    display = remote.display,
-                    profiles = state.remoteDisplayProfiles,
-                    busy = remote.busy,
-                    onSmaller = { vm.setRemoteTextSize(action = "smaller") },
-                    onLarger = { vm.setRemoteTextSize(action = "larger") },
-                    onReset = { vm.setRemoteTextSize(action = "reset") },
-                    onFontScaleCommit = { scale -> vm.setRemoteTextSize(fontScale = scale) },
-                    onDpiChange = { dpi -> vm.setRemoteTextSize(dpi = dpi) },
-                    onSelectProfile = { profile -> vm.setRemoteDisplayProfile(profile) },
-                )
-
-                // 6. Primary "Send to Reader" CTA
-                val capturing = remote.activeJob?.let { !it.complete && it.isServerActive } == true
-                Button(
-                    onClick = { showCaptureDialog = true },
-                    enabled = !remote.busy && !capturing,
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
-                    Icon(Icons.AutoMirrored.Filled.Send, contentDescription = null, modifier = Modifier.size(18.dp))
-                    Spacer(Modifier.width(8.dp))
-                    Text(
-                        when {
-                            capturing -> "Capture in progress…"
-                            !state.readerDevicePubKey.isNullOrBlank() -> "Capture & Send to Reader (.bce)"
-                            else -> "Send to Reader"
-                        }
-                    )
-                }
-
-                // 7. Live Capture & Background Cache Progress Card
-                remote.activeJob?.let { activeJob ->
-                    CaptureProgressCard(
-                        job = activeJob,
-                        readerConnected = state.connected && state.authorized,
-                        supportsPagePack = "remote_pages" in state.readerFeatures,
-                        supportsBceBook = state.readerSupportsBceV1,
-                        streamPaused = remote.streamState == RemoteStreamState.PAUSED_FOR_CAPTURE,
-                        onPause = { vm.pauseRemoteCapture(activeJob.jobId) },
-                        onResume = { vm.resumeRemoteCapture(activeJob.jobId) },
-                        onStop = { vm.stopRemoteCapture(activeJob.jobId) },
-                        onPreviewAgain = { vm.startRemoteStream() },
+                        selected = src.id == activeId,
+                        onClick = { vm.selectCarrelCastSource(src.id) },
+                        label = { Text(src.name) },
                     )
                 }
             }
         }
 
-        // 8. Cached Books list (shared across CarrelCast & Phone Cast captures)
+        if (!configured) {
+            RemoteUnconfiguredCard(onOpenSettings = onOpenSettings)
+        } else {
+            // 1. Connection & ADB status bar
+            RemoteStatusStrip(
+                streamState = remote.streamState,
+                adbConnected = remote.adbConnected,
+                serverMode = remote.serverMode,
+                streamError = remote.streamError,
+                busy = remote.busy,
+                onRefresh = { vm.refreshRemoteStatus() },
+                onOpenSettings = onOpenSettings,
+            )
+
+            // 2. Live aspect-ratio-locked viewport with touch pass-through
+            RemotePreviewViewport(
+                frame = frame,
+                display = remote.display,
+                streamState = remote.streamState,
+                preview1Bit = remote.preview1Bit,
+                onInput = { vm.sendRemoteInput(it) },
+                onResumePreview = { vm.startRemoteStream() },
+            )
+
+            // 3. Preview utility row: 1-bit e-ink toggle, Send BMP frame, Reconnect
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                FilterChip(
+                    selected = remote.preview1Bit,
+                    onClick = { vm.setRemotePreview1Bit(!remote.preview1Bit) },
+                    label = { Text("E-Ink 1-Bit") },
+                    leadingIcon = if (remote.preview1Bit) {
+                        { Icon(Icons.Default.Check, contentDescription = null, modifier = Modifier.size(16.dp)) }
+                    } else null,
+                )
+                if (state.canSendPreviewBmp) {
+                    OutlinedButton(
+                        onClick = { vm.sendCurrentRemoteFrameAsBmp() },
+                        enabled = !remote.sendingPreviewBmp && frame != null,
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                    ) {
+                        if (remote.sendingPreviewBmp) {
+                            CircularProgressIndicator(Modifier.size(14.dp), strokeWidth = 2.dp)
+                            Spacer(Modifier.width(6.dp))
+                        }
+                        Text("Send frame BMP")
+                    }
+                }
+                if (remote.streamState == RemoteStreamState.ERROR ||
+                    remote.streamState == RemoteStreamState.DISCONNECTED ||
+                    remote.streamState == RemoteStreamState.PAUSED_FOR_CAPTURE
+                ) {
+                    OutlinedButton(
+                        onClick = { vm.startRemoteStream() },
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                    ) {
+                        Icon(Icons.Default.PlayArrow, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text(if (remote.streamState == RemoteStreamState.PAUSED_FOR_CAPTURE) "Preview again" else "Reconnect")
+                    }
+                }
+            }
+
+            // 4. Quick Action Strip: dynamic server apps (Kindle, Kobo, Libby, Aurora, …), Home, Back, Keyboard
+            RemoteQuickActionStrip(
+                apps = remote.apps,
+                onLaunch = { pkg -> vm.sendRemoteInput(RemoteInput.Launch(pkg)) },
+                onHome = { vm.sendRemoteInput(RemoteInput.Key(RemoteReaderProtocol.KEYCODE_HOME)) },
+                onBack = { vm.sendRemoteInput(RemoteInput.Key(RemoteReaderProtocol.KEYCODE_BACK)) },
+                onKeyboard = { showKeyboardDialog = true },
+            )
+
+            // 5. Text Sizing, Density (DPI) & Paired Reader Display Profile Controls
+            TextSizingControlsCard(
+                display = remote.display,
+                profiles = state.remoteDisplayProfiles,
+                busy = remote.busy,
+                onSmaller = { vm.setRemoteTextSize(action = "smaller") },
+                onLarger = { vm.setRemoteTextSize(action = "larger") },
+                onReset = { vm.setRemoteTextSize(action = "reset") },
+                onFontScaleCommit = { scale -> vm.setRemoteTextSize(fontScale = scale) },
+                onDpiChange = { dpi -> vm.setRemoteTextSize(dpi = dpi) },
+                onSelectProfile = { profile -> vm.setRemoteDisplayProfile(profile) },
+            )
+
+            // 6. Primary "Send to Reader" CTA
+            val capturing = remote.activeJob?.let { !it.complete && it.isServerActive } == true
+            Button(
+                onClick = { showCaptureDialog = true },
+                enabled = !remote.busy && !capturing,
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Icon(Icons.AutoMirrored.Filled.Send, contentDescription = null, modifier = Modifier.size(18.dp))
+                Spacer(Modifier.width(8.dp))
+                Text(
+                    when {
+                        capturing -> "Capture in progress…"
+                        !state.readerDevicePubKey.isNullOrBlank() -> "Capture & Send to Reader (.bce)"
+                        else -> "Send to Reader"
+                    }
+                )
+            }
+
+            // 7. Live Capture & Background Cache Progress Card
+            remote.activeJob?.let { activeJob ->
+                CaptureProgressCard(
+                    job = activeJob,
+                    readerConnected = state.connected && state.authorized,
+                    supportsPagePack = "remote_pages" in state.readerFeatures,
+                    supportsBceBook = state.readerSupportsBceV1,
+                    streamPaused = remote.streamState == RemoteStreamState.PAUSED_FOR_CAPTURE,
+                    onPause = { vm.pauseRemoteCapture(activeJob.jobId) },
+                    onResume = { vm.resumeRemoteCapture(activeJob.jobId) },
+                    onStop = { vm.stopRemoteCapture(activeJob.jobId) },
+                    onPreviewAgain = { vm.startRemoteStream() },
+                )
+            }
+        }
+
+        // 8. Cached CarrelCast Books list
         if (remote.jobs.isNotEmpty()) {
             Text(
-                "Cached Cast Books (${remote.jobs.size})",
+                "Cached CarrelCast Books (${remote.jobs.size})",
                 style = MaterialTheme.typography.titleMedium,
                 modifier = Modifier.padding(top = 4.dp),
             )
@@ -379,340 +333,6 @@ fun RemoteReaderScreen(
 }
 
 @Composable
-private fun PhoneCastLocalSection(
-    vm: MainViewModel,
-    state: UiState,
-) {
-    val context = LocalContext.current
-    val lifecycleOwner = LocalLifecycleOwner.current
-    val castState by PhoneCastService.state.collectAsStateWithLifecycle()
-    val previewBitmap by PhoneCastService.latestPreviewFrame.collectAsStateWithLifecycle()
-    val accConnected by PhoneCastAccessibilityService.connected.collectAsStateWithLifecycle()
-
-    var installedApps by remember { mutableStateOf(LocalReadingApp.detectInstalled(context)) }
-    var accEnabled by remember { mutableStateOf(PhoneCastAccessibilityService.isEnabled(context)) }
-    var overlayGranted by remember { mutableStateOf(Settings.canDrawOverlays(context)) }
-
-    var selectedPkg by remember {
-        mutableStateOf(
-            installedApps.firstOrNull { it.installed }?.packageName
-                ?: castState.targetPackage
-        )
-    }
-    var bookTitle by remember { mutableStateOf("") }
-    var maxPagesText by remember { mutableStateOf("200") }
-    var paceMsText by remember { mutableStateOf("1200") }
-
-    // Refresh installed apps & system permissions whenever returning from Android Settings.
-    DisposableEffect(lifecycleOwner) {
-        val observer = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_RESUME) {
-                installedApps = LocalReadingApp.detectInstalled(context)
-                accEnabled = PhoneCastAccessibilityService.isEnabled(context)
-                overlayGranted = Settings.canDrawOverlays(context)
-            }
-        }
-        lifecycleOwner.lifecycle.addObserver(observer)
-        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
-    }
-
-    val mediaProjectionLauncher = rememberLauncherForActivityResult(
-        ActivityResultContracts.StartActivityForResult()
-    ) { result ->
-        val data = result.data
-        if (result.resultCode == Activity.RESULT_OK && data != null) {
-            PhoneCastService.startWithProjection(context, result.resultCode, data)
-        }
-    }
-
-    val targetW = state.readerScreenWidth
-    val targetH = state.readerScreenHeight
-
-    // 1. Reading apps installed on this phone
-    OutlinedCard(Modifier.fillMaxWidth()) {
-        Column(
-            modifier = Modifier.padding(12.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            Text("Local Reading Apps on This Phone", style = MaterialTheme.typography.titleSmall)
-            Text(
-                "Cast directly from apps already signed in on your phone. Bluecarrel crops system bars, " +
-                    "aspect-fits cleanly into ${targetW}×${targetH}, and auto-reopens the app on page turn.",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                for (app in installedApps) {
-                    val isSelected = selectedPkg == app.packageName
-                    FilterChip(
-                        selected = isSelected,
-                        onClick = {
-                            selectedPkg = app.packageName
-                            PhoneCastService.setTargetPackage(app.packageName)
-                        },
-                        enabled = app.installed,
-                        label = {
-                            Text(if (app.installed) "${app.label} ✓" else "${app.label} (not installed)")
-                        },
-                    )
-                }
-            }
-        }
-    }
-
-    // 2. Permission status chips
-    OutlinedCard(Modifier.fillMaxWidth()) {
-        Column(
-            modifier = Modifier.padding(12.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            Text("Permissions & Blackout Curtain", style = MaterialTheme.typography.titleSmall)
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                FilterChip(
-                    selected = castState.projectionActive,
-                    onClick = {
-                        if (castState.projectionActive) {
-                            PhoneCastService.stop(context)
-                        } else {
-                            val mgr = context.getSystemService(MediaProjectionManager::class.java)
-                            runCatching { mediaProjectionLauncher.launch(mgr.createScreenCaptureIntent()) }
-                        }
-                    },
-                    label = { Text(if (castState.projectionActive) "Screen Capture ✓" else "Screen Capture") },
-                )
-                val accessibilityReady = accConnected || accEnabled
-                FilterChip(
-                    selected = accessibilityReady,
-                    onClick = {
-                        runCatching {
-                            context.startActivity(
-                                Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)
-                                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                            )
-                        }
-                    },
-                    label = { Text(if (accessibilityReady) "Accessibility ✓" else "Accessibility") },
-                )
-                FilterChip(
-                    selected = overlayGranted,
-                    onClick = {
-                        runCatching {
-                            context.startActivity(
-                                Intent(
-                                    Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
-                                    Uri.parse("package:${context.packageName}"),
-                                ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                            )
-                        }
-                    },
-                    label = { Text(if (overlayGranted) "Overlay Curtain ✓" else "Overlay Curtain") },
-                )
-            }
-
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
-            ) {
-                Column(Modifier.weight(1f).padding(end = 12.dp)) {
-                    Text("OLED Blackout Curtain", style = MaterialTheme.typography.bodyMedium)
-                    Text(
-                        "Pure #000000 overlay at min brightness during capture; tap phone anywhere to wake instantly (~100ms blink per page).",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
-                Switch(
-                    checked = castState.curtainEnabled,
-                    onCheckedChange = { PhoneCastService.setCurtainEnabled(it) },
-                )
-            }
-
-            castState.statusNote?.let { note ->
-                Text(note, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary)
-            }
-            castState.error?.let { err ->
-                Text(err, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
-            }
-        }
-    }
-
-    // 3. Single Frame Preview & Live Page Turn Controls
-    OutlinedCard(Modifier.fillMaxWidth()) {
-        Column(
-            modifier = Modifier.padding(12.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
-        ) {
-            Text("Single Frame Preview / Live Cast", style = MaterialTheme.typography.titleSmall)
-            Box(
-                modifier = Modifier.fillMaxWidth(),
-                contentAlignment = Alignment.Center,
-            ) {
-                Box(
-                    modifier = Modifier
-                        .heightIn(min = 180.dp, max = 300.dp)
-                        .aspectRatio((targetW.toFloat() / targetH.toFloat()).coerceIn(0.45f, 1.5f))
-                        .clip(RoundedCornerShape(10.dp))
-                        .background(EINK_PAPER)
-                        .border(1.5.dp, MaterialTheme.colorScheme.outlineVariant, RoundedCornerShape(10.dp)),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    if (previewBitmap != null) {
-                        Image(
-                            bitmap = previewBitmap!!.asImageBitmap(),
-                            contentDescription = "Phone Cast 1-bit preview",
-                            contentScale = ContentScale.Fit,
-                            modifier = Modifier.fillMaxSize(),
-                        )
-                    } else {
-                        Text(
-                            "${targetW}×${targetH} 1-bit preview\nTap Capture Frame",
-                            style = MaterialTheme.typography.bodySmall,
-                            textAlign = TextAlign.Center,
-                            color = Color.DarkGray,
-                            modifier = Modifier.padding(12.dp),
-                        )
-                    }
-                }
-            }
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                FilledTonalButton(
-                    onClick = { vm.capturePhoneCastSingleFrame(selectedPkg, direction = 0) },
-                    enabled = castState.projectionActive && !castState.capturing,
-                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
-                ) { Text("Capture Frame") }
-                OutlinedButton(
-                    onClick = { vm.capturePhoneCastSingleFrame(selectedPkg, direction = -1) },
-                    enabled = castState.projectionActive && (accConnected || accEnabled) && !castState.capturing,
-                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
-                ) { Text("Prev Page") }
-                OutlinedButton(
-                    onClick = { vm.capturePhoneCastSingleFrame(selectedPkg, direction = +1) },
-                    enabled = castState.projectionActive && (accConnected || accEnabled) && !castState.capturing,
-                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
-                ) { Text("Next Page") }
-                if (state.canSendPreviewBmp) {
-                    OutlinedButton(
-                        onClick = { vm.sendPhoneCastFrameAsBmp() },
-                        enabled = previewBitmap != null && !state.remote.sendingPhoneCastBmp,
-                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
-                    ) {
-                        if (state.remote.sendingPhoneCastBmp) {
-                            CircularProgressIndicator(Modifier.size(14.dp), strokeWidth = 2.dp)
-                            Spacer(Modifier.width(6.dp))
-                        }
-                        Text("Send BMP")
-                    }
-                }
-            }
-        }
-    }
-
-    // 4. Batch Capture into Device-Bound Encrypted .bce Book
-    ElevatedCard(Modifier.fillMaxWidth()) {
-        Column(
-            modifier = Modifier.padding(14.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
-        ) {
-            Text("Capture & Send to Reader (.bce)", style = MaterialTheme.typography.titleMedium)
-            val hasKey = !state.readerDevicePubKey.isNullOrBlank()
-            Text(
-                if (hasKey) {
-                    "Encrypts captured pages on-device with BCE1 bound to your paired X4 Pro, then sends /Books/<title>.bce over BLE."
-                } else {
-                    "Connect your X4 Pro once so its BCE1 device_pubkey is stored before batch capturing."
-                },
-                style = MaterialTheme.typography.bodySmall,
-                color = if (hasKey) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.error,
-            )
-            OutlinedTextField(
-                value = bookTitle,
-                onValueChange = { bookTitle = it },
-                label = { Text("Book title") },
-                placeholder = { Text("My Reading Book") },
-                singleLine = true,
-                enabled = !castState.capturing,
-                modifier = Modifier.fillMaxWidth(),
-            )
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                OutlinedTextField(
-                    value = maxPagesText,
-                    onValueChange = { maxPagesText = it.filter(Char::isDigit).take(4) },
-                    label = { Text("Max pages") },
-                    singleLine = true,
-                    enabled = !castState.capturing,
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                    modifier = Modifier.weight(1f),
-                )
-                OutlinedTextField(
-                    value = paceMsText,
-                    onValueChange = { paceMsText = it.filter(Char::isDigit).take(5) },
-                    label = { Text("Gentle pace (ms)") },
-                    singleLine = true,
-                    enabled = !castState.capturing,
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                    modifier = Modifier.weight(1f),
-                )
-            }
-
-            if (castState.capturing) {
-                val progress = if (castState.captureMaxPages > 0) {
-                    (castState.capturePages.toFloat() / castState.captureMaxPages.toFloat()).coerceIn(0f, 1f)
-                } else 0f
-                LinearProgressIndicator(progress = { progress }, modifier = Modifier.fillMaxWidth())
-                Text(
-                    "Capturing \"${castState.captureTitle}\": ${castState.capturePages} / ${castState.captureMaxPages} pages",
-                    style = MaterialTheme.typography.bodySmall,
-                )
-                OutlinedButton(
-                    onClick = { vm.stopPhoneCastBatchCapture() },
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
-                    Icon(Icons.Default.Close, contentDescription = null, modifier = Modifier.size(16.dp))
-                    Spacer(Modifier.width(6.dp))
-                    Text("Stop & Encrypt Captured Pages")
-                }
-            } else {
-                Button(
-                    onClick = {
-                        val maxP = (maxPagesText.toIntOrNull() ?: 200).coerceIn(1, 2000)
-                        val pace = (paceMsText.toLongOrNull() ?: 1_200L).coerceIn(450L, 10_000L)
-                        vm.startPhoneCastBatchCapture(
-                            targetPackage = selectedPkg,
-                            title = bookTitle.trim().ifBlank { "Phone Cast Book" },
-                            maxPages = maxP,
-                            paceMs = pace,
-                            useCurtain = castState.curtainEnabled,
-                        )
-                    },
-                    enabled = hasKey && castState.projectionActive && (accConnected || accEnabled),
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
-                    Icon(Icons.AutoMirrored.Filled.Send, contentDescription = null, modifier = Modifier.size(18.dp))
-                    Spacer(Modifier.width(8.dp))
-                    Text("Capture & Send to Reader (.bce)")
-                }
-            }
-        }
-    }
-}
-
-@Composable
 private fun RemoteUnconfiguredCard(onOpenSettings: () -> Unit) {
     ElevatedCard(Modifier.fillMaxWidth()) {
         Column(
@@ -722,7 +342,7 @@ private fun RemoteUnconfiguredCard(onOpenSettings: () -> Unit) {
             Text("CarrelCast Server", style = MaterialTheme.typography.titleLarge)
             Text(
                 "Add a self-hosted CarrelCast server in Book Sources to stream reading apps remotely, " +
-                    "dial in exact font size and 1-bit e-ink contrast live, and pull device-bound encrypted .bce books for your X4 Pro.",
+                    "dial in exact font size and 1-bit e-ink contrast live, and pull device-bound encrypted .bce books for your paired reader.",
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
@@ -1402,7 +1022,7 @@ private fun StartCaptureDialog(
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text(
                     if (hasDevicePubKey) {
-                        "Open the book to the starting page first. CarrelCast will encrypt the captured pages with BCE1 for your paired X4 Pro and sync book.bce automatically."
+                        "Open the book to the starting page first. CarrelCast will encrypt the captured pages with BCE1 for your paired reader and sync book.bce automatically."
                     } else {
                         "Open the book to the starting page first. Starting capture pauses the live preview and pulls 1-bit pages to this phone in the background."
                     },

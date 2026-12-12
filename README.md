@@ -4,23 +4,23 @@ Android companion app that pairs with e-ink readers over Bluetooth LE — from a
 zero-server phone-only setup all the way to full self-hosted libraries.
 
 ```text
-Simple (phone-only):  Kindle / Kobo / Libby / OPDS / Local EPUBs ──▶ Bluecarrel app ──▶ Xteink X4 Pro (BLE)
-Advanced (self-host): CWA / Shelfback / CarrelCast (HTTPS)       ──▶ Bluecarrel app ──▶ Xteink X4 Pro (BLE)
+Simple (phone-only):  OPDS / Kobo / Cloud / Local EPUBs    ──▶ Bluecarrel app ──▶ E-Ink Reader (BLE)
+Advanced (self-host): CWA / Shelfback / CarrelCast (HTTPS) ──▶ Bluecarrel app ──▶ E-Ink Reader (BLE)
 ```
 
 Supports **multi-board e-ink readers** (ESP32-S3 and ESP32-C3 — including
 **Xteink X4 Pro**, **Xteink X4 Classic**, **Xteink X4 / X3**, **Paper Mono**,
 **Seeed Sticky**, **M5Stack PaperS3**, and **LilyGO T5 S3 Pro**) running
 [Bluecarrel firmware](https://github.com/jaymart1983/bluecarrel-firmware),
-automatically adapting Phone Cast, CarrelCast, and BLE updates to the paired
-reader's board and screen dimensions. With built-in **multi-board USB-C flashing
-directly from your Android phone**, you can flash a stock reader without a
-computer and start reading right away — no cloud account and no self-hosted
-server required.
+automatically adapting CarrelCast display profiles and BLE firmware updates to
+the paired reader's board and screen dimensions. With built-in **multi-board
+USB-C flashing directly from your Android phone**, you can flash a stock reader
+without a computer and start reading right away — no cloud account and no
+self-hosted server required.
 
 ## Test builds
 
-- **[Latest app test release (`v1.0.34-test`)](https://github.com/jaymart1983/bluecarrel-app/releases/tag/v1.0.34-test)** (download the APK on your phone)
+- **[Latest app test release (`v1.0.35-test`)](https://github.com/jaymart1983/bluecarrel-app/releases/tag/v1.0.35-test)** (download the APK on your phone)
 - **[Latest firmware test release (`x4pro-20261212.2134-test`)](https://github.com/jaymart1983/bluecarrel-firmware/releases/tag/x4pro-20261212.2134-test)** (adds `.bce` encrypted Page-Books & EPUBs)
 - **[Latest stable firmware release](https://github.com/jaymart1983/bluecarrel-firmware/releases/latest)**
 - [All app releases](https://github.com/jaymart1983/bluecarrel-app/releases)
@@ -36,29 +36,21 @@ first, install the app, then pair from the reader's Settings page.
 ## What it does
 
 ### Everyday & Phone-Only Features (no server required)
-- **Phone Cast for Kindle, Kobo & Libby.** Cast pages directly from the
-  **Kindle**, **Kobo**, or **Libby** apps already installed on your Android
-  phone to your paired reader at its exact screen resolution (e.g. `480×800` or
-  `540×960`). Includes status/nav-bar cropping, aspect-fit sharp 1-bit e-ink
-  rendering, optional Accessibility page-turns & auto-reopen when you switch
-  back from other phone apps, a `#000000` **OLED Black Curtain** overlay to save
-  phone battery (tapping wakes the screen immediately), and offline capture into
-  device-encrypted `.bce` page-books for off-grid reading.
-- **Readium LCP *(Coming Soon — Certification In Progress)*.** Built-in support
-  for **Readium LCP**-protected bookstore and library EPUBs (including automatic
-  key retrieval from OPDS catalogs) is under active development and awaiting
-  official **EDRLab LCP certification** before full public rollout.
 - **Multi-Source Book Library.** Connect **OPDS 1.2 & 2.0** catalogs (with
   OAuth PKCE / Basic / Bearer auth and starter presets like eBooks.com
   Bookshelf & Readino), **Kobo**, **Cloud Folders** (Dropbox, OneDrive, Google
   Drive), local device folders (SAF), or share/import local EPUBs directly.
+- **Readium LCP *(Coming Soon — Certification In Progress)*.** Built-in support
+  for **Readium LCP**-protected bookstore and library EPUBs (including automatic
+  key retrieval from OPDS catalogs) is under active development and awaiting
+  official **EDRLab LCP certification** before full public rollout.
 - **In-App EPUB Reader & Standalone Progress.** Read on your phone with
   customizable text size and dark mode, with reading positions synced
   automatically between your phone and reader.
-- **Universal Device-Bound Encryption (`.bce`).** Both Page-Books and (optionally)
-  standard EPUBs can be encrypted end-to-end to your paired reader's hardware
-  NVS public key (ECDH P-256 + AES-256-GCM) so neither the phone cache nor a
-  removed microSD card holds readable book files.
+- **Universal Device-Bound Encryption (`.bce`).** Both CarrelCast Page-Books and
+  (optionally) standard EPUBs can be encrypted end-to-end to your paired
+  reader's hardware NVS public key (ECDH P-256 + AES-256-GCM) so neither the
+  phone cache nor a removed microSD card holds readable book files.
 - **Multi-Board USB-C Flashing & Signed BLE Updates.** Pick your reader model
   (ESP32-S3 or ESP32-C3) and flash directly from your Android phone over a USB-C
   data cable (auto-detecting the attached chip, warning on MCU mismatch, and
@@ -78,18 +70,22 @@ first, install the app, then pair from the reader's Settings page.
 - **[Shelfback](https://github.com/jaymart1983/shelfback):** Optional automated
   library ingest into CWA with e-ink cover preparation.
 - **[CarrelCast](https://github.com/jaymart1983/carrelcast):** Optional
-  self-hosted remote display & encrypted page-book server. Add it as a generic
-  **CarrelCast server** in **Book Sources** to preview books, adjust text size
-  and DPI live from your phone, and cache full encrypted `.bce` books in the
-  background without keeping your phone screen awake.
+  self-hosted remote display & encrypted page-book server. Add one or more
+  **CarrelCast** servers under **More → Book Sources** (or **More → CarrelCast**)
+  to reveal the conditional **CarrelCast** tab, where you can live-preview at
+  your paired reader's exact `screen_width × screen_height` profile, adjust text
+  size/DPI and E-Ink 1-bit preview live, and capture full device-encrypted
+  `.bce` books in the background. When no CarrelCast server is configured, the
+  tab stays hidden so the app stays clean and focused on Library & Store.
 
 ## Requirements
 
 - Android 10 (API 29) or later with Bluetooth LE (and USB Host/OTG if flashing
   firmware over a USB-C cable).
-- An Xteink X4 Pro running
+- A supported e-ink reader (such as the Xteink X4 Pro, X4 Classic, X4/X3, Paper
+  Mono, Sticky, PaperS3, or LilyGO T5 S3 Pro) running
   [Bluecarrel firmware](https://github.com/jaymart1983/bluecarrel-firmware) (or
-  a stock X4 Pro connected over USB-C for initial flashing).
+  a stock reader connected over USB-C for initial flashing).
 - *Optional (for self-hosted CWA):* A
   [Calibre-Web Automated](https://github.com/crocodilestick/Calibre-Web-Automated)
   server reachable over **HTTPS** (see [docs/cwa-setup.md](docs/cwa-setup.md)).
@@ -105,10 +101,10 @@ first, install the app, then pair from the reader's Settings page.
    Bluecarrel. Grant Bluetooth and notification permissions, and allow
    unrestricted background battery use when asked so BLE sync works in the
    background. Future app updates install directly from **More → Updates**.
-2. **Flash the X4 Pro** *(first-time install on a stock reader)*: wake the
+2. **Flash your reader** *(first-time install on a stock reader)*: wake the
    reader and connect it to your phone with a USB-C data cable. On an unpaired
    app, tap the **USB-C** pill in the top bar (or **More → Connect over
-   USB-C**) to pick the X4 Pro and tap **Flash latest over USB-C**. On an
+   USB-C**) to pick your board model and tap **Flash latest over USB-C**. On an
    already-paired device, a green USB icon appears directly on your reader's
    top-bar pill (**pill → Firmware**). *(Want a 16 MB stock backup first? See
    [First install over USB](https://github.com/jaymart1983/bluecarrel-firmware#first-install-over-usb).)*
@@ -116,16 +112,15 @@ first, install the app, then pair from the reader's Settings page.
    tap **More → Bluetooth → Pair** (or **Pair** on the top-bar pill) and enter
    the 6-digit passkey shown on the reader.
 4. **Choose how you load books:**
-   - **Phone Cast (Kindle / Kobo / Libby):** open the **Remote** tab → **Phone
-     Cast (Local Apps)**, grant Screen Capture (and optionally Accessibility &
-     Overlay for hands-free page turns + OLED Black Curtain), preview your book,
-     and tap **Send to Reader** to cache an encrypted `.bce` book offline.
    - **Book Sources (OPDS / Kobo / Cloud / Local / CarrelCast):** open **More →
      Book Sources** (or **More → Calibre** for CWA) to add catalogs, cloud
-     folders, or a [CarrelCast](https://github.com/jaymart1983/carrelcast)
-     server.
+     folders, local folders, or a
+     [CarrelCast](https://github.com/jaymart1983/carrelcast) server.
+   - **CarrelCast (optional self-hosted):** once a CarrelCast server is added,
+     open the **CarrelCast** tab to stream, adjust text size/DPI for your paired
+     reader profile, and capture encrypted `.bce` books for offline reading.
    - **Sync books:** mark any catalog book **Offline** in the **Store** tab to
-     mirror it automatically to the X4 Pro over Bluetooth.
+     mirror it automatically to your paired reader over Bluetooth.
 5. *Optional:* enable **Encrypt books on reader SD card** under **More →
    Bluetooth** to also wrap standard EPUBs in `.bce` device-bound encryption.
 

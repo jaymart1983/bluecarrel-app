@@ -600,7 +600,7 @@ fun BookSourcesSettingsContent(
                 )
                 Text(
                     "Connect a self-hosted CarrelCast server for remote reading streams and device-bound .bce capture. " +
-                        "You can add multiple servers and switch between them in the Remote tab.",
+                        "You can add multiple servers and switch between them in the CarrelCast tab.",
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
