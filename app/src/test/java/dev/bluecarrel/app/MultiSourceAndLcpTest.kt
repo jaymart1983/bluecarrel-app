@@ -156,32 +156,46 @@ class MultiSourceAndLcpTest {
             {
               "metadata": {"title": "Readino"},
               "links": [
-                {"rel": "search", "href": "/opds/search{?query}", "templated": true},
-                {"rel": "next", "href": "/opds/page/2"}
+                {"rel": ["search"], "href": "/api/v2/opds2/search{?query}", "templated": true},
+                {"rel": "next", "href": "/api/v2/opds2/page/2"}
               ],
-              "navigation": [{"title": "Bestsellers", "href": "/opds/bestsellers"}],
+              "navigation": [{"title": "Bestsellers", "href": "/api/v2/opds2/bestsellers"}],
+              "groups": [
+                {
+                  "metadata": {"title": "Genres"},
+                  "navigation": [{"title": "Sci-Fi", "href": "/api/v2/opds2/genres/scifi"}]
+                }
+              ],
               "publications": [
                 {
                   "metadata": {"title": "Project Hail Mary", "author": "Andy Weir", "identifier": "urn:isbn:9780593135204"},
                   "links": [
-                    {"rel": "http://opds-spec.org/acquisition", "type": "application/vnd.readium.lcp.license.v1.0+json", "href": "/dl/phm.lcpl"}
+                    {"rel": ["http://opds-spec.org/acquisition"], "type": "application/vnd.readium.lcp.license.v1.0+json", "href": "/dl/phm.lcpl"}
                   ],
                   "images": [{"href": "/covers/phm.jpg"}]
                 }
               ]
             }
         """.trimIndent()
-        val page = GenericOpdsClient.parseOpds2Json(opds2, "https://readino.com/opds/", "src-1")
+        val page = GenericOpdsClient.parseOpds2Json(opds2, "https://readino.com/api/v2/opds2", "src-1")
         assertEquals("Readino", page.title)
-        assertEquals("https://readino.com/opds/page/2", page.nextUrl)
-        assertEquals(1, page.navigation.size)
+        assertEquals("https://readino.com/api/v2/opds2/page/2", page.nextUrl)
+        assertEquals(2, page.navigation.size)
+        assertEquals("Sci-Fi", page.navigation[1].title)
         assertEquals(1, page.books.size)
         assertTrue(page.books[0].isLcp)
         assertEquals("9780593135204", page.books[0].isbn)
         assertEquals(
-            "https://readino.com/opds/search?query=hail%20mary",
+            "https://readino.com/api/v2/opds2/search?query=hail%20mary",
             GenericOpdsClient.expandSearchTemplate(page.searchUrlTemplate!!, "hail mary")
         )
+
+        val readinoPreset = BookSourceStore.PRESETS.first { it.id == "preset-readino-lcp" }
+        assertEquals("https://readino.com/api/v2/opds2", readinoPreset.url)
+        val migrated = BookSourceStore.parse(
+            """{"version":1,"sources":[{"id":"preset-readino-lcp","name":"Readino","type":"OPDS","url":"https://readino.com/opds/","lcp_enabled":true}]}"""
+        )
+        assertEquals("https://readino.com/api/v2/opds2", migrated.single().url)
     }
 
     @Test

@@ -134,7 +134,7 @@ class BookSourceStore(private val file: File) {
                 id = "preset-readino-lcp",
                 name = "Readino (OPDS 2.0 + LCP)",
                 type = BookSourceType.OPDS,
-                url = "https://readino.com/opds/",
+                url = "https://readino.com/api/v2/opds2",
                 lcpEnabled = true,
             ),
             BookSourceConfig(
@@ -180,12 +180,19 @@ class BookSourceStore(private val file: File) {
                     val o = arr.optJSONObject(i) ?: continue
                     val type = runCatching { BookSourceType.valueOf(o.optString("type")) }.getOrNull() ?: continue
                     val auth = runCatching { BookSourceAuth.valueOf(o.optString("auth")) }.getOrDefault(BookSourceAuth.NONE)
+                    val id = o.optString("id").ifBlank { UUID.randomUUID().toString() }
+                    val rawUrl = o.optString("url")
+                    val url = if (id == "preset-readino-lcp" && rawUrl.trimEnd('/') == "https://readino.com/opds") {
+                        "https://readino.com/api/v2/opds2"
+                    } else {
+                        rawUrl
+                    }
                     add(
                         BookSourceConfig(
-                            id = o.optString("id").ifBlank { UUID.randomUUID().toString() },
+                            id = id,
                             name = o.optString("name").ifBlank { type.label },
                             type = type,
-                            url = o.optString("url"),
+                            url = url,
                             auth = auth,
                             username = o.optString("username"),
                             secret = o.optString("secret"),
@@ -318,15 +325,24 @@ class GenericOpdsClient(
             var nextUrl: String? = null
             var searchTemplate: String? = null
 
+            fun linkRels(l: JSONObject): List<String> {
+                val raw = l.opt("rel") ?: return emptyList()
+                return when (raw) {
+                    is String -> listOf(raw.lowercase())
+                    is JSONArray -> (0 until raw.length()).mapNotNull { idx ->
+                        raw.optString(idx).takeIf { it.isNotBlank() }?.lowercase()
+                    }
+                    else -> emptyList()
+                }
+            }
+
             root.optJSONArray("links")?.let { links ->
                 for (i in 0 until links.length()) {
                     val l = links.optJSONObject(i) ?: continue
-                    val rel = l.optString("rel").lowercase()
+                    val rels = linkRels(l)
                     val href = resolveHref(baseUrl, l.optString("href")) ?: continue
-                    when {
-                        rel == "next" -> nextUrl = href
-                        rel == "search" -> searchTemplate = href
-                    }
+                    if ("next" in rels) nextUrl = href
+                    if ("search" in rels) searchTemplate = href
                 }
             }
 
@@ -359,10 +375,10 @@ class GenericOpdsClient(
                 pub.optJSONArray("links")?.let { links ->
                     for (i in 0 until links.length()) {
                         val l = links.optJSONObject(i) ?: continue
-                        val rel = l.optString("rel").lowercase()
+                        val rels = linkRels(l)
                         val type = l.optString("type").lowercase()
                         val href = resolveHref(baseUrl, l.optString("href")) ?: continue
-                        if (!rel.contains("acquisition")) continue
+                        if (rels.none { it.contains("acquisition") }) continue
                         if (type.contains("lcp.license") || href.endsWith(".lcpl", ignoreCase = true)) {
                             if (lcpUrl == null) lcpUrl = href
                         } else if (type.contains("epub") || href.endsWith(".epub", ignoreCase = true)) {
@@ -402,7 +418,7 @@ class GenericOpdsClient(
                     author = author,
                     downloadUrl = chosenUrl,
                     coverUrl = coverUrl,
-                    filename = safeFilenameFor(pubTitle, author, if (isLcp) "epub" else "epub"),
+                    filename = safeFilenameFor(pubTitle, author, "epub"),
                     description = description,
                     format = if (isLcp) "lcpl" else "epub",
                     sizeBytes = sizeBytes,
@@ -434,9 +450,20 @@ class GenericOpdsClient(
                         for (j in 0 until links.length()) {
                             val l = links.optJSONObject(j) ?: continue
                             val href = resolveHref(baseUrl, l.optString("href")) ?: continue
-                            if (l.optString("rel") == "self" && gTitle.isNotBlank()) {
+                            if ("self" in linkRels(l) && gTitle.isNotBlank()) {
                                 navigation += OpdsNavLink(gTitle, href)
                             }
+                        }
+                    }
+                    g.optJSONArray("navigation")?.let { nav ->
+                        for (j in 0 until nav.length()) {
+                            val item = nav.optJSONObject(j) ?: continue
+                            val href = resolveHref(baseUrl, item.optString("href")) ?: continue
+                            navigation += OpdsNavLink(
+                                title = item.optString("title").ifBlank { href },
+                                href = href,
+                                subtitle = gTitle,
+                            )
                         }
                     }
                     g.optJSONArray("publications")?.let { pubs ->
