@@ -25,6 +25,8 @@ class EpubBook private constructor(
     val toc: List<TocEntry>,
     private val cumulativeSizes: LongArray,
     val totalSize: Long,
+    private val lcpContentKey: ByteArray? = null,
+    private val lcpEncryptedEntries: Map<String, Boolean> = emptyMap(),
 ) : Closeable {
 
     data class SpineItem(
@@ -85,13 +87,16 @@ class EpubBook private constructor(
         return exact?.title?.ifBlank { null } ?: "Chapter ${spineIndex + 1}"
     }
 
-    /** Reads raw bytes of any resource inside the EPUB archive, or null if absent. */
+    /** Reads raw bytes of any resource inside the EPUB archive (decrypting LCP entries in RAM). */
     fun readEntry(zipPath: String): ByteArray? {
         val normalized = normalizeZipPath(zipPath)
         val entry = zip.getEntry(normalized)
             ?: zip.getEntry(runCatching { URLDecoder.decode(normalized, "UTF-8") }.getOrDefault(normalized))
             ?: return null
-        return zip.getInputStream(entry).use { it.readBytes() }
+        val raw = zip.getInputStream(entry).use { it.readBytes() }
+        val deflateCompressed = lcpEncryptedEntries[normalized] ?: return raw
+        val key = lcpContentKey ?: return null
+        return ReadiumLcp.decryptResource(key, raw, deflateCompressed)
     }
 
     override fun close() {
@@ -99,9 +104,10 @@ class EpubBook private constructor(
     }
 
     companion object {
-        fun open(file: File): EpubBook {
+        fun open(file: File, lcpContentKey: ByteArray? = null): EpubBook {
             val zip = ZipFile(file)
             try {
+                val lcpEntries = parseEncryptionXml(zip)
                 val opfPath = findOpfPath(zip)
                 val opfDir = opfPath.substringBeforeLast('/', "").let { if (it.isEmpty()) "" else "$it/" }
                 val opfEntry = zip.getEntry(opfPath) ?: error("Missing OPF package: $opfPath")
@@ -191,11 +197,45 @@ class EpubBook private constructor(
                     toc = toc,
                     cumulativeSizes = cumulative,
                     totalSize = running,
+                    lcpContentKey = lcpContentKey,
+                    lcpEncryptedEntries = lcpEntries,
                 )
             } catch (t: Throwable) {
                 runCatching { zip.close() }
                 throw t
             }
+        }
+
+        private fun parseEncryptionXml(zip: ZipFile): Map<String, Boolean> {
+            val entry = zip.getEntry("META-INF/encryption.xml") ?: return emptyMap()
+            return runCatching {
+                val doc = zip.getInputStream(entry).use { parseXml(it) }
+                val out = LinkedHashMap<String, Boolean>()
+                val nodes = doc.getElementsByTagName("*")
+                for (i in 0 until nodes.length) {
+                    val el = nodes.item(i) as? Element ?: continue
+                    if (el.localNameOrTag() != "encrypteddata") continue
+                    var isAes256 = false
+                    var uri = ""
+                    var deflated = false
+                    val descendants = el.getElementsByTagName("*")
+                    for (j in 0 until descendants.length) {
+                        val d = descendants.item(j) as? Element ?: continue
+                        when (d.localNameOrTag()) {
+                            "encryptionmethod" -> if (d.getAttribute("Algorithm").equals("http://www.w3.org/2001/04/xmlenc#aes256-cbc", true)) {
+                                isAes256 = true
+                            }
+                            "cipherreference" -> {
+                                val u = d.getAttribute("URI").trim()
+                                if (u.isNotEmpty()) uri = normalizeZipPath(runCatching { URLDecoder.decode(u, "UTF-8") }.getOrDefault(u))
+                            }
+                            "compression" -> if (d.getAttribute("Method").trim() == "8") deflated = true
+                        }
+                    }
+                    if (isAes256 && uri.isNotEmpty()) out[uri] = deflated
+                }
+                out
+            }.getOrDefault(emptyMap())
         }
 
         private fun findOpfPath(zip: ZipFile): String {

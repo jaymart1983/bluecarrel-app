@@ -63,6 +63,7 @@ import dev.bluecarrel.app.transferRate
 import dev.bluecarrel.app.UiState
 import dev.bluecarrel.app.data.ApkInstall
 import dev.bluecarrel.app.data.BlePermissions
+import dev.bluecarrel.app.data.BookSourceConfig
 import dev.bluecarrel.app.data.DiscoveredReader
 import dev.bluecarrel.app.data.Book
 import dev.bluecarrel.app.data.BookRow
@@ -344,27 +345,51 @@ fun AppScaffold(vm: MainViewModel) {
                 }
 
                 if (state.tab == AppTab.STORE) {
-                    OutlinedTextField(
-                        value = state.query,
-                        onValueChange = { vm.setQuery(it) },
-                        label = { Text("Search the library") },
-                        singleLine = true,
-                        trailingIcon = {
-                            IconButton(onClick = { vm.runSearch() }) {
-                                Icon(Icons.Filled.Search, contentDescription = "Search")
-                            }
-                        },
-                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
-                        keyboardActions = KeyboardActions(onSearch = { vm.runSearch() }),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 12.dp, vertical = 6.dp),
+                    StoreSourceBar(
+                        cwaConfigured = state.config.serverConfigured,
+                        sources = state.bookSources,
+                        activeSourceId = state.activeStoreSourceId,
+                        onSelectSource = { vm.selectStoreSource(it) },
+                        onOpenSources = { settingsSection = SettingsSection.SOURCES },
                     )
-                    if (state.searching) {
-                        LinearProgressIndicator(Modifier.fillMaxWidth())
+                    if (state.activeStoreSourceId == "cwa") {
+                        OutlinedTextField(
+                            value = state.query,
+                            onValueChange = { vm.setQuery(it) },
+                            label = { Text("Search the library") },
+                            singleLine = true,
+                            trailingIcon = {
+                                IconButton(onClick = { vm.runSearch() }) {
+                                    Icon(Icons.Filled.Search, contentDescription = "Search")
+                                }
+                            },
+                            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                            keyboardActions = KeyboardActions(onSearch = { vm.runSearch() }),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 12.dp, vertical = 6.dp),
+                        )
+                        if (state.searching) {
+                            LinearProgressIndicator(Modifier.fillMaxWidth())
+                        }
                     }
                 }
 
+            if (state.tab == AppTab.STORE && state.activeStoreSourceId != "cwa") {
+                val cachedNames = remember(state.library) { state.library.map { it.book.filename }.toSet() }
+                ExternalStorePane(
+                    state = state,
+                    cachedFilenames = cachedNames,
+                    onSearch = { vm.searchExternalSource(it) },
+                    onNavigate = { href -> vm.browseExternalSource(href, pushBreadcrumb = true) },
+                    onNavigateBack = { vm.navigateExternalBack() },
+                    onRefresh = { vm.browseExternalSource() },
+                    onNextPage = { next -> vm.browseExternalSource(next, pushBreadcrumb = true) },
+                    onDownloadBook = { book -> vm.downloadExternalBook(book) },
+                    onAddToCwa = { book -> vm.addLocalBookToCwa(book) },
+                    onOpenSources = { settingsSection = SettingsSection.SOURCES },
+                )
+            } else {
             PullToRefreshBox(
                 isRefreshing = pulled,
                 onRefresh = { pulled = true; vm.pullToRefresh() },
@@ -408,6 +433,7 @@ fun AppScaffold(vm: MainViewModel) {
             }
             }
             }
+            }
         }
     }
 
@@ -441,6 +467,35 @@ fun AppScaffold(vm: MainViewModel) {
             onCheckAppUpdate = { vm.checkAppUpdate() },
             onInstallApp = { vm.installLatestApp() },
             onResumeAppInstall = { vm.resumeAppInstall() },
+            onAddSource = { vm.addBookSource(it) },
+            onRemoveSource = { vm.removeBookSource(it) },
+            onBrowseSource = { id ->
+                settingsSection = null
+                vm.setTab(AppTab.STORE)
+                vm.selectStoreSource(id)
+            },
+            onImportLocalFile = { uri ->
+                settingsSection = null
+                vm.importLocalUri(uri)
+            },
+            onConnectSafFolder = { uri, label -> vm.connectSafFolder(uri, label) },
+            onStartCloudOAuth = { src -> vm.startCloudOAuth(src) },
+        )
+    }
+
+    state.pendingOAuthUrl?.let { authUrl ->
+        val ctx = LocalContext.current
+        LaunchedEffect(authUrl) {
+            vm.clearPendingOAuthUrl()
+            runCatching { ctx.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(authUrl))) }
+        }
+    }
+
+    state.pendingLcpUnlock?.let { lcpPrompt ->
+        LcpPassphraseDialog(
+            prompt = lcpPrompt,
+            onSubmit = { pass -> vm.submitLcpPassphrase(pass) },
+            onDismiss = { vm.dismissLcpPrompt() },
         )
     }
 
@@ -517,8 +572,11 @@ fun AppScaffold(vm: MainViewModel) {
             onRemove = { vm.removeOffline(detailRow) },
             onOpen = { vm.openInReader(detailRow) },
             canAddToCalibre = "book_download" in state.readerFeatures && state.config.serverConfigured,
+            canAddLocalToCwa = !detailRow.onReaderOnly && detailRow.cached &&
+                detailRow.book.isNonCwaSource && !detailRow.book.isLcp && state.config.serverConfigured,
             onLink = { detailOf = null; vm.openLinkPicker(detailRow) },
             onAddToCalibre = { vm.addToCalibre(detailRow) },
+            onAddLocalToCwa = { detailOf = null; vm.addLocalBookToCwa(detailRow.book) },
             onRemoveFromReader = { detailOf = null; vm.removeFromReader(detailRow) },
         )
     } else if (detailOf != null) {
@@ -536,6 +594,7 @@ fun AppScaffold(vm: MainViewModel) {
                 syncedProgress = state.readingSyncedProgress,
                 darkMode = state.config.readerDarkMode,
                 fontSizeSp = state.config.readerFontSizeSp,
+                lcpContentKey = vm.lcpKeyForBook(readingBook.filename),
                 onToggleDarkMode = { vm.setReaderDarkMode(it) },
                 onFontSizeChange = { vm.setReaderFontSize(it) },
                 onProgressChanged = { spine, count, frac, pct, immediate ->
@@ -1845,8 +1904,11 @@ private fun BookDetailSheet(
     onOpen: () -> Unit,
     /** Reader-only rows: the reader can send the book back and Calibre is set up. */
     canAddToCalibre: Boolean = false,
+    /** Non-CWA local/OPDS/cloud/Kobo books when Calibre is configured. */
+    canAddLocalToCwa: Boolean = false,
     onLink: () -> Unit = {},
     onAddToCalibre: () -> Unit = {},
+    onAddLocalToCwa: () -> Unit = {},
     onRemoveFromReader: () -> Unit = {},
 ) {
     val book = row.book
@@ -1957,6 +2019,11 @@ private fun BookDetailSheet(
                     Text("Remove from reader")
                 }
             }
+            if (canAddLocalToCwa && !busy) {
+                OutlinedButton(onClick = onAddLocalToCwa, modifier = Modifier.fillMaxWidth()) {
+                    Text("Add to Calibre (CWA)")
+                }
+            }
             if (!row.onReaderOnly && row.cached && canOpen) {
                 OutlinedButton(
                     onClick = onOpen,
@@ -1982,6 +2049,10 @@ private fun BookDetailSheet(
             DetailField("Published", book.published)
             DetailField("Language", book.language)
             DetailField("Tags", book.tags.joinToString(" · "))
+            DetailField("ASIN", book.asin)
+            DetailField("ISBN", book.isbn)
+            if (book.sourceType != "CWA") DetailField("Source", book.sourceType)
+            DetailField("DRM", book.drmLabel)
             DetailField("Format", book.format.uppercase())
             DetailField("Size", humanSize(book.sizeBytes))
             DetailField("Filename", book.filename)
@@ -2159,6 +2230,7 @@ private fun BigCover(url: String?, covers: CoverCache, creds: Pair<String, Strin
  * lists every section except [FIRMWARE], which opens from the reader pill.
  */
 enum class SettingsSection(val label: String) {
+    SOURCES("Book sources"),
     CALIBRE("Calibre"),
     BLUETOOTH("Bluetooth"),
     UPDATES("Updates"),
@@ -2193,6 +2265,12 @@ private fun SettingsSheet(
     onInstallApp: () -> Unit,
     /** Back from Android's "allow installs from this app" screen. */
     onResumeAppInstall: () -> Unit,
+    onAddSource: (BookSourceConfig) -> Unit,
+    onRemoveSource: (String) -> Unit,
+    onBrowseSource: (String) -> Unit,
+    onImportLocalFile: (Uri) -> Unit,
+    onConnectSafFolder: (Uri, String) -> Unit,
+    onStartCloudOAuth: (BookSourceConfig) -> Unit,
 ) {
     var c by remember(section, config) { mutableStateOf(config) }
 
@@ -2209,6 +2287,17 @@ private fun SettingsSheet(
             Text(section.label, style = MaterialTheme.typography.titleLarge)
 
             when (section) {
+                SettingsSection.SOURCES -> {
+                    BookSourcesSettingsContent(
+                        state = state,
+                        onAddSource = onAddSource,
+                        onRemoveSource = onRemoveSource,
+                        onBrowseSource = onBrowseSource,
+                        onImportLocalFile = onImportLocalFile,
+                        onConnectSafFolder = onConnectSafFolder,
+                        onStartCloudOAuth = onStartCloudOAuth,
+                    )
+                }
                 SettingsSection.CALIBRE -> {
                     Field("Server URL", c.serverUrl, error = httpsError(c.serverUrl)) { c = c.copy(serverUrl = it) }
                     Field("Username", c.username) { c = c.copy(username = it) }

@@ -68,6 +68,8 @@ class CoverCache(
                     ?.let { return@withContext it.alsoAsDeviceThumb(key) }
             }
 
+            if (!HttpGuard.isHttps(url)) return@withContext null
+
             val bytes = runCatching {
                 val req = Request.Builder().url(url)
                 // A cover anywhere but the configured server goes without credentials.
@@ -79,16 +81,27 @@ class CoverCache(
                 }
             }.getOrNull() ?: return@withContext null
 
-            runCatching {
-                val tmp = File(dir, ".$key.${System.nanoTime()}.tmp")
-                tmp.writeBytes(bytes)
-                if (!tmp.renameTo(onDisk)) {
-                    onDisk.delete()
-                    if (!tmp.renameTo(onDisk)) tmp.delete()
-                }
-            }
-            decode(bytes)?.also { memory.put(key, it) }?.alsoAsDeviceThumb(key)
+            storeBytes(key, bytes)
         }
+
+    /** Seeds a locally extracted cover (e.g. from an imported EPUB) under a synthetic URL key. */
+    fun putLocal(urlKey: String, bytes: ByteArray): Bitmap? {
+        if (bytes.isEmpty() || bytes.size > HttpGuard.COVER_MAX) return null
+        return storeBytes(keyOf(urlKey), bytes)
+    }
+
+    private fun storeBytes(key: String, bytes: ByteArray): Bitmap? {
+        val onDisk = File(dir, key)
+        runCatching {
+            val tmp = File(dir, ".$key.${System.nanoTime()}.tmp")
+            tmp.writeBytes(bytes)
+            if (!tmp.renameTo(onDisk)) {
+                onDisk.delete()
+                if (!tmp.renameTo(onDisk)) tmp.delete()
+            }
+        }
+        return decode(bytes)?.also { memory.put(key, it) }?.alsoAsDeviceThumb(key)
+    }
 
     /**
      * The reader-ready 1-bit thumbnail for [book]'s cover, rendering (and, if
