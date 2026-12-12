@@ -336,6 +336,21 @@ class BleClient(private val context: Context) {
             it.state == "error" || it.pending?.req != req
         }
 
+        /** Parses and validates the 130-hex-char uncompressed P-256 `device_pubkey` from an `about` JSON object. */
+        fun parseAboutDevicePubKey(about: JSONObject): String? {
+            val raw = about.optString("device_pubkey", "").trim().lowercase()
+            return raw.takeIf { BceEncryptor.isValidRecipientPubKeyHex(it) }
+        }
+
+        /** Parses the `features` string array from an `about` JSON object (including `bce_v1` and `pagebook`). */
+        fun parseAboutFeatures(about: JSONObject): Set<String> {
+            val arr = about.optJSONArray("features") ?: return emptySet()
+            return (0 until arr.length()).mapNotNull { arr.optString(it).trim().ifBlank { null } }.toSet()
+        }
+
+        const val FEATURE_BCE_V1 = "bce_v1"
+        const val FEATURE_PAGEBOOK = "pagebook"
+
         private fun ByteArray.toHex(): String =
             joinToString("") { "%02x".format(it) }
     }
@@ -712,6 +727,9 @@ class BleClient(private val context: Context) {
         mtu = DEFAULT_MTU
         downloadChunkMax = null
         downloadWindowed = false
+        devicePubKey = null
+        supportsBceV1 = false
+        supportsPagebook = false
         priorityHigh = false
         phy = null
         _connection.value = BleConnection.IDLE
@@ -2172,6 +2190,31 @@ class BleClient(private val context: Context) {
     }
 
     // ------------------------------------------------------------ download
+
+    /** Uncompressed P-256 `device_pubkey` (130 hex chars) advertised by this connection's `about` doc. */
+    @Volatile
+    var devicePubKey: String? = null
+        private set
+
+    /** True when this connection's `about` document advertises `bce_v1`. */
+    @Volatile
+    var supportsBceV1: Boolean = false
+        private set
+
+    /** True when this connection's `about` document advertises `pagebook`. */
+    @Volatile
+    var supportsPagebook: Boolean = false
+        private set
+
+    /**
+     * Records BCE1/pagebook features and `device_pubkey` parsed from this connection's `about` doc.
+     */
+    fun setAboutCapabilities(about: JSONObject) {
+        val features = parseAboutFeatures(about)
+        supportsBceV1 = FEATURE_BCE_V1 in features
+        supportsPagebook = FEATURE_PAGEBOOK in features
+        devicePubKey = parseAboutDevicePubKey(about)
+    }
 
     /**
      * What this reader's `about` document says downloads may use:

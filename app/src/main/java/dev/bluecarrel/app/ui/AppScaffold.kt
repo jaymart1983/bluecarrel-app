@@ -77,6 +77,7 @@ import dev.bluecarrel.app.data.DEFAULT_UPDATES_PAGE
 import dev.bluecarrel.app.data.DEFAULT_UPDATES_URL
 import dev.bluecarrel.app.data.HTTPS_REQUIRED
 import dev.bluecarrel.app.data.HttpGuard
+import dev.bluecarrel.app.data.REMOTE_URL_REQUIRED
 import dev.bluecarrel.app.usb.UsbFlashPhase
 import dev.bluecarrel.app.usb.UsbFlashProgress
 import dev.bluecarrel.app.usb.UsbReaderInfo
@@ -331,7 +332,7 @@ fun AppScaffold(vm: MainViewModel) {
             val shown = if (state.tab == AppTab.LIBRARY) state.library else state.rows
 
             Column(Modifier.fillMaxSize()) {
-                TabRow(selectedTabIndex = if (state.tab == AppTab.LIBRARY) 0 else 1) {
+                TabRow(selectedTabIndex = state.tab.ordinal) {
                     Tab(
                         selected = state.tab == AppTab.LIBRARY,
                         onClick = { vm.setTab(AppTab.LIBRARY) },
@@ -341,6 +342,11 @@ fun AppScaffold(vm: MainViewModel) {
                         selected = state.tab == AppTab.STORE,
                         onClick = { vm.setTab(AppTab.STORE) },
                         text = { Text("Store") },
+                    )
+                    Tab(
+                        selected = state.tab == AppTab.REMOTE,
+                        onClick = { vm.setTab(AppTab.REMOTE) },
+                        text = { Text("Remote") },
                     )
                 }
 
@@ -375,7 +381,13 @@ fun AppScaffold(vm: MainViewModel) {
                     }
                 }
 
-            if (state.tab == AppTab.STORE && state.activeStoreSourceId != "cwa") {
+            if (state.tab == AppTab.REMOTE) {
+                RemoteReaderScreen(
+                    vm = vm,
+                    state = state,
+                    onOpenSettings = { settingsSection = SettingsSection.SOURCES },
+                )
+            } else if (state.tab == AppTab.STORE && state.activeStoreSourceId != "cwa") {
                 val cachedNames = remember(state.library) { state.library.map { it.book.filename }.toSet() }
                 ExternalStorePane(
                     state = state,
@@ -476,12 +488,19 @@ fun AppScaffold(vm: MainViewModel) {
                 vm.setTab(AppTab.STORE)
                 vm.selectStoreSource(id)
             },
+            onOpenCarrelCast = { id ->
+                settingsSection = null
+                vm.openCarrelCastSource(id)
+            },
             onImportLocalFile = { uri ->
                 settingsSection = null
                 vm.importLocalUri(uri)
             },
             onConnectSafFolder = { uri, label -> vm.connectSafFolder(uri, label) },
             onStartCloudOAuth = { src -> vm.startCloudOAuth(src) },
+            onTestRemoteReader = { url, token -> vm.testRemoteReaderConnection(url, token) },
+            onClearRemoteTest = { vm.clearRemoteConnectionTest() },
+            onToggleEncryptBooks = { vm.setEncryptBooksForReader(it) },
         )
     }
 
@@ -2243,6 +2262,7 @@ private fun BigCover(url: String?, covers: CoverCache, creds: Pair<String, Strin
 enum class SettingsSection(val label: String) {
     SOURCES("Book sources"),
     CALIBRE("Calibre"),
+    REMOTE_READER("CarrelCast"),
     BLUETOOTH("Bluetooth"),
     UPDATES("Updates"),
     FIRMWARE("Firmware"),
@@ -2279,9 +2299,13 @@ private fun SettingsSheet(
     onAddSource: (BookSourceConfig) -> Unit,
     onRemoveSource: (String) -> Unit,
     onBrowseSource: (String) -> Unit,
+    onOpenCarrelCast: (String) -> Unit,
     onImportLocalFile: (Uri) -> Unit,
     onConnectSafFolder: (Uri, String) -> Unit,
     onStartCloudOAuth: (BookSourceConfig) -> Unit,
+    onTestRemoteReader: (String, String) -> Unit,
+    onClearRemoteTest: () -> Unit,
+    onToggleEncryptBooks: (Boolean) -> Unit,
 ) {
     var c by remember(section, config) { mutableStateOf(config) }
 
@@ -2304,6 +2328,9 @@ private fun SettingsSheet(
                         onAddSource = onAddSource,
                         onRemoveSource = onRemoveSource,
                         onBrowseSource = onBrowseSource,
+                        onOpenCarrelCast = onOpenCarrelCast,
+                        onTestRemoteReader = onTestRemoteReader,
+                        onClearRemoteTest = onClearRemoteTest,
                         onImportLocalFile = onImportLocalFile,
                         onConnectSafFolder = onConnectSafFolder,
                         onStartCloudOAuth = onStartCloudOAuth,
@@ -2317,6 +2344,53 @@ private fun SettingsSheet(
                         "https:// server address only, no path.",
                         style = MaterialTheme.typography.bodySmall,
                     )
+                }
+
+                SettingsSection.REMOTE_READER -> {
+                    DisposableEffect(Unit) {
+                        onDispose { onClearRemoteTest() }
+                    }
+                    Field(
+                        label = "CarrelCast URL",
+                        value = c.remoteReaderUrl,
+                        error = remoteReaderUrlError(c.remoteReaderUrl),
+                    ) { c = c.copy(remoteReaderUrl = it) }
+                    Field(
+                        label = "Bearer token (optional)",
+                        value = c.remoteReaderToken,
+                        secret = true,
+                    ) { c = c.copy(remoteReaderToken = it) }
+                    Text(
+                        "Use https:// or a Tailscale (*.ts.net) / local hostname (e.g. http://server.your-tailnet.ts.net:8780). " +
+                            "You can also add multiple CarrelCast servers under Book sources.",
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                    val test = state.remote.connectionTest
+                    OutlinedButton(
+                        onClick = { onTestRemoteReader(c.remoteReaderUrl, c.remoteReaderToken) },
+                        enabled = !test.testing && c.remoteReaderUrl.isNotBlank() &&
+                            remoteReaderUrlError(c.remoteReaderUrl) == null,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        if (test.testing) {
+                            CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
+                            Spacer(Modifier.width(8.dp))
+                            Text("Testing…")
+                        } else {
+                            Text("Test connection")
+                        }
+                    }
+                    test.detail?.let { detail ->
+                        Text(
+                            detail,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = when (test.ok) {
+                                true -> READER_CONNECTED
+                                false -> MaterialTheme.colorScheme.error
+                                null -> MaterialTheme.colorScheme.onSurfaceVariant
+                            },
+                        )
+                    }
                 }
 
                 SettingsSection.BLUETOOTH -> {
@@ -2335,6 +2409,12 @@ private fun SettingsSheet(
                                     append("\nAccepts: " + d.uploadKinds.joinToString(", "))
                                 }
                             }
+                            if (!state.readerDevicePubKey.isNullOrBlank()) {
+                                append("\nBCE1 device key: stored (${state.readerDevicePubKey.take(12)}…)")
+                            }
+                            if (state.readerSupportsBceV1) {
+                                append("\nBCE1 encryption: supported")
+                            }
                             append(
                                 "\n\nYour offline Library mirrors to the paired reader over " +
                                     "Bluetooth. Reading positions sync forward-only so progress " +
@@ -2343,6 +2423,25 @@ private fun SettingsSheet(
                         },
                         style = MaterialTheme.typography.bodySmall,
                     )
+                    HorizontalDivider(Modifier.padding(vertical = 4.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Column(Modifier.weight(1f).padding(end = 12.dp)) {
+                            Text("Encrypt EPUBs for reader (.bce)", style = MaterialTheme.typography.bodyMedium)
+                            Text(
+                                "Encrypts EPUB uploads on-the-fly with BCE1 bound to your paired X4 Pro when the reader supports bce_v1.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        Switch(
+                            checked = state.config.encryptBooksForReader,
+                            onCheckedChange = onToggleEncryptBooks,
+                        )
+                    }
                     // Both halves of pairing in one place. Re-pairing is Forget, then Pair.
                     OutlinedButton(
                         onClick = onPair,
@@ -2836,22 +2935,27 @@ private fun SettingsSheet(
             // Only the sections that actually hold editable fields get a Save.
             // Merge only the edited section's fields onto the latest config so
             // preferences changed elsewhere are never overwritten.
-            if (section == SettingsSection.CALIBRE || section == SettingsSection.UPDATES) {
+            if (section == SettingsSection.CALIBRE ||
+                section == SettingsSection.UPDATES ||
+                section == SettingsSection.REMOTE_READER
+            ) {
+                val merged = when (section) {
+                    SettingsSection.CALIBRE -> config.copy(
+                        serverUrl = c.serverUrl,
+                        username = c.username,
+                        password = c.password,
+                    )
+                    SettingsSection.UPDATES -> config.copy(updatesUrl = c.updatesUrl)
+                    SettingsSection.REMOTE_READER -> config.copy(
+                        remoteReaderUrl = c.remoteReaderUrl,
+                        remoteReaderToken = c.remoteReaderToken,
+                    )
+                    else -> config
+                }
                 Spacer(Modifier.height(4.dp))
                 Button(
-                    onClick = {
-                        val merged = when (section) {
-                            SettingsSection.CALIBRE -> config.copy(
-                                serverUrl = c.serverUrl,
-                                username = c.username,
-                                password = c.password,
-                            )
-                            SettingsSection.UPDATES -> config.copy(updatesUrl = c.updatesUrl)
-                            else -> config
-                        }
-                        onSave(merged)
-                    },
-                    enabled = c.urlProblem == null,
+                    onClick = { onSave(merged) },
+                    enabled = merged.urlProblem == null,
                     modifier = Modifier.fillMaxWidth(),
                 ) {
                     Text("Save")
@@ -2942,6 +3046,10 @@ private fun Field(
 /** [HTTPS_REQUIRED] for a filled-in URL that is not https, else null. */
 private fun httpsError(url: String): String? =
     if (url.isNotBlank() && !HttpGuard.isHttps(url)) HTTPS_REQUIRED else null
+
+/** [REMOTE_URL_REQUIRED] for a filled-in Remote Reader URL that fails validation, else null. */
+private fun remoteReaderUrlError(url: String): String? =
+    if (url.isNotBlank() && !HttpGuard.isRemoteReaderUrl(url)) REMOTE_URL_REQUIRED else null
 
 /**
  * Shown when nothing has been saved offline yet.

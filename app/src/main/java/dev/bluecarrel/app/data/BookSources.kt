@@ -22,6 +22,7 @@ enum class BookSourceType(val label: String) {
     GOOGLE_DRIVE("Google Drive folder"),
     SAF_FOLDER("Device / synced folder"),
     KOBO("Kobo library"),
+    CARRELCAST("CarrelCast server"),
 }
 
 enum class BookSourceAuth(val label: String) {

@@ -43,14 +43,15 @@ fun StoreSourceBar(
         horizontalArrangement = Arrangement.spacedBy(8.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        if (cwaConfigured || sources.isEmpty()) {
+        val catalogSources = sources.filter { it.type != BookSourceType.CARRELCAST }
+        if (cwaConfigured || catalogSources.isEmpty()) {
             FilterChip(
                 selected = activeSourceId == "cwa",
                 onClick = { onSelectSource("cwa") },
                 label = { Text(if (cwaConfigured) "Calibre (CWA)" else "Calibre") },
             )
         }
-        for (src in sources) {
+        for (src in catalogSources) {
             FilterChip(
                 selected = activeSourceId == src.id,
                 onClick = { onSelectSource(src.id) },
@@ -292,6 +293,9 @@ fun BookSourcesSettingsContent(
     onAddSource: (BookSourceConfig) -> Unit,
     onRemoveSource: (String) -> Unit,
     onBrowseSource: (String) -> Unit,
+    onOpenCarrelCast: (String) -> Unit,
+    onTestRemoteReader: (String, String) -> Unit,
+    onClearRemoteTest: () -> Unit,
     onImportLocalFile: (Uri) -> Unit,
     onConnectSafFolder: (Uri, String) -> Unit,
     onStartCloudOAuth: (BookSourceConfig) -> Unit,
@@ -316,6 +320,12 @@ fun BookSourcesSettingsContent(
     var refreshToken by remember { mutableStateOf("") }
     var clientId by remember { mutableStateOf("") }
     var folderPath by remember { mutableStateOf("") }
+
+    DisposableEffect(addType) {
+        onDispose {
+            if (addType == BookSourceType.CARRELCAST) onClearRemoteTest()
+        }
+    }
 
     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
         Text(
@@ -366,7 +376,11 @@ fun BookSourcesSettingsContent(
                         )
                     }
                     Row {
-                        TextButton(onClick = { onBrowseSource(src.id) }) { Text("Open") }
+                        if (src.type == BookSourceType.CARRELCAST) {
+                            TextButton(onClick = { onOpenCarrelCast(src.id) }) { Text("Open CarrelCast") }
+                        } else {
+                            TextButton(onClick = { onBrowseSource(src.id) }) { Text("Open") }
+                        }
                         TextButton(onClick = { onRemoveSource(src.id) }) {
                             Text("Remove", color = MaterialTheme.colorScheme.error)
                         }
@@ -401,15 +415,24 @@ fun BookSourcesSettingsContent(
         ) {
             listOf(
                 BookSourceType.OPDS,
+                BookSourceType.CARRELCAST,
+                BookSourceType.KOBO,
                 BookSourceType.DROPBOX,
                 BookSourceType.ONEDRIVE,
                 BookSourceType.GOOGLE_DRIVE,
-                BookSourceType.KOBO,
             ).forEach { t ->
                 FilterChip(
                     selected = addType == t,
                     onClick = { addType = t },
-                    label = { Text(t.label.removeSuffix(" folder").removeSuffix(" catalog")) },
+                    label = {
+                        Text(
+                            t.label
+                                .removeSuffix(" folder")
+                                .removeSuffix(" catalog")
+                                .removeSuffix(" server")
+                                .removeSuffix(" library")
+                        )
+                    },
                 )
             }
         }
@@ -553,17 +576,74 @@ fun BookSourcesSettingsContent(
                     modifier = Modifier.fillMaxWidth(),
                 ) { Text("Open Kobo sign-in in browser") }
             }
+            BookSourceType.CARRELCAST -> {
+                val urlInvalid = url.isNotBlank() && !HttpGuard.isRemoteReaderUrl(url)
+                OutlinedTextField(
+                    value = url,
+                    onValueChange = { url = it },
+                    label = { Text("CarrelCast URL (https:// or Tailscale/LAN http://)") },
+                    placeholder = { Text("http://server.your-tailnet.ts.net:8780") },
+                    isError = urlInvalid,
+                    supportingText = if (urlInvalid) {
+                        { Text(REMOTE_URL_REQUIRED) }
+                    } else null,
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                OutlinedTextField(
+                    value = secret,
+                    onValueChange = { secret = it },
+                    label = { Text("Bearer token (optional)") },
+                    visualTransformation = PasswordVisualTransformation(),
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Text(
+                    "Connect a self-hosted CarrelCast server for remote reading streams and device-bound .bce capture. " +
+                        "You can add multiple servers and switch between them in the Remote tab.",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                val test = state.remote.connectionTest
+                OutlinedButton(
+                    onClick = { onTestRemoteReader(url, secret) },
+                    enabled = !test.testing && HttpGuard.isRemoteReaderUrl(url),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    if (test.testing) {
+                        CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
+                        Spacer(Modifier.width(8.dp))
+                        Text("Testing…")
+                    } else {
+                        Text("Test connection")
+                    }
+                }
+                test.detail?.let { detail ->
+                    Text(
+                        detail,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = when (test.ok) {
+                            true -> MaterialTheme.colorScheme.primary
+                            false -> MaterialTheme.colorScheme.error
+                            null -> MaterialTheme.colorScheme.onSurfaceVariant
+                        },
+                    )
+                }
+            }
             BookSourceType.SAF_FOLDER -> Unit
         }
 
         Button(
             onClick = {
                 val (devId, serial) = if (addType == BookSourceType.KOBO) KoboClient.newVirtualIdentity() else ("" to "")
+                val resolvedAuth = if (addType == BookSourceType.CARRELCAST) {
+                    if (secret.isNotBlank()) BookSourceAuth.BEARER else BookSourceAuth.NONE
+                } else auth
                 val cfg = BookSourceConfig(
                     name = name.trim().ifBlank { addType.label },
                     type = addType,
-                    url = url.trim(),
-                    auth = auth,
+                    url = url.trim().trimEnd('/'),
+                    auth = resolvedAuth,
                     username = username.trim(),
                     secret = secret.trim(),
                     refreshToken = refreshToken.trim(),
@@ -577,6 +657,7 @@ fun BookSourcesSettingsContent(
             },
             enabled = when (addType) {
                 BookSourceType.OPDS -> HttpGuard.isHttps(url)
+                BookSourceType.CARRELCAST -> HttpGuard.isRemoteReaderUrl(url)
                 BookSourceType.DROPBOX, BookSourceType.ONEDRIVE, BookSourceType.GOOGLE_DRIVE ->
                     secret.isNotBlank() || clientId.isNotBlank()
                 BookSourceType.KOBO -> secret.isNotBlank() || refreshToken.isNotBlank()

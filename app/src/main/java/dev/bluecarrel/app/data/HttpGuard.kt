@@ -28,10 +28,50 @@ object HttpGuard {
     const val RELEASES_MAX = 512L * 1024
     const val SUMS_MAX = 64L * 1024
 
+    // Remote Reader bridge payloads: JSON status/manifests, live preview frames, and 1-bit pages.
+    const val REMOTE_JSON_MAX = 2L * 1024 * 1024
+    const val REMOTE_FRAME_MAX = 8L * 1024 * 1024
+    const val REMOTE_PAGE_MAX = 4L * 1024 * 1024
+
     /** An absolute https:// URL that parses. */
     fun isHttps(url: String): Boolean {
         val v = url.trim()
         return v.startsWith("https://", ignoreCase = true) && v.toHttpUrlOrNull() != null
+    }
+
+    /**
+     * Validates the Remote Reader bridge URL: allows any valid `https://` URL, or
+     * `http://` strictly for Tailscale (`*.ts.net`, `100.64.0.0/10`) and private LAN/local hosts.
+     * Public internet `http://` URLs are rejected.
+     */
+    fun isRemoteReaderUrl(url: String): Boolean {
+        val v = url.trim()
+        val parsed = v.toHttpUrlOrNull() ?: return false
+        if (parsed.isHttps) return true
+        if (!parsed.scheme.equals("http", ignoreCase = true)) return false
+        return isLocalOrTailscaleHost(parsed.host)
+    }
+
+    /** True for Tailscale MagicDNS/CGNAT hosts, mDNS/LAN suffixes, loopback, and RFC1918 IPv4. */
+    fun isLocalOrTailscaleHost(host: String): Boolean {
+        val h = host.trim().trimEnd('.').lowercase()
+        if (h.isEmpty()) return false
+        if (h == "localhost" || h == "::1") return true
+        if (h.endsWith(".ts.net") || h.endsWith(".local") || h.endsWith(".lan") || h.endsWith(".home.arpa")) {
+            return true
+        }
+        val parts = h.split('.')
+        if (parts.size == 4) {
+            val octets = parts.map { it.toIntOrNull() ?: return false }
+            if (octets.any { it !in 0..255 }) return false
+            val (a, b, _, _) = octets
+            return a == 127 ||
+                a == 10 ||
+                (a == 172 && b in 16..31) ||
+                (a == 192 && b == 168) ||
+                (a == 100 && b in 64..127)
+        }
+        return false
     }
 
     /**

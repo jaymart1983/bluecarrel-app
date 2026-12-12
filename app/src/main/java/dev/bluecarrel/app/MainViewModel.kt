@@ -7,6 +7,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.res.Configuration
+import android.graphics.Bitmap
 import android.hardware.usb.UsbManager
 import android.net.Uri
 import android.provider.OpenableColumns
@@ -16,6 +17,7 @@ import androidx.lifecycle.AndroidViewModel
 import dev.bluecarrel.app.sync.ReaderPresence
 import dev.bluecarrel.app.sync.ReaderSyncService
 import androidx.lifecycle.viewModelScope
+import dev.bluecarrel.app.cast.*
 import dev.bluecarrel.app.data.*
 import dev.bluecarrel.app.usb.*
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -50,14 +52,15 @@ import java.util.Locale
 import java.util.concurrent.TimeUnit
 
 /**
- * The app's two surfaces.
+ * The app's top-level surfaces.
  *
  * STORE is the whole Calibre library, searched rather than listed: a large
  * library is not something to scroll, and it is not something to mirror onto a
  * reader either. LIBRARY is what has been saved offline — the finite set the
- * reader's own library mirrors.
+ * reader's own library mirrors. REMOTE streams and captures pages from the
+ * Unraid Remote Reader bridge.
  */
-enum class AppTab { LIBRARY, STORE }
+enum class AppTab { LIBRARY, STORE, REMOTE }
 
 /** A transfer in flight, for the progress bar. BLE is slow enough to need one. */
 data class TransferProgress(
@@ -524,8 +527,44 @@ data class UiState(
     val readingLocalPos: PositionSyncPlanner.LocalAppPosition? = null,
     /** Latest synced progress (kosync / X4 Pro) for [readingBook] when opened. */
     val readingSyncedProgress: Progress? = null,
+    /** Uncompressed P-256 `device_pubkey` (130 hex chars) for the paired reader, persisted across sleep. */
+    val readerDevicePubKey: String? = null,
+    /** Remote Reader / CarrelCast / Phone Cast live preview, text-sizing, and capture/cache state. */
+    val remote: RemoteReaderUiState = RemoteReaderUiState(),
 ) {
     val connected: Boolean get() = connection == BleConnection.CONNECTED
+
+    /** True when the paired X4 Pro advertises BCE1 device-bound encryption support (`bce_v1`). */
+    val readerSupportsBceV1: Boolean get() = BleClient.FEATURE_BCE_V1 in readerFeatures
+
+    /** True when the paired X4 Pro advertises `pagebook` playback support. */
+    val readerSupportsPagebook: Boolean get() = BleClient.FEATURE_PAGEBOOK in readerFeatures
+
+    /** All configured CarrelCast server book sources with valid URLs. */
+    val carrelCastSources: List<BookSourceConfig>
+        get() = bookSources.filter { it.type == BookSourceType.CARRELCAST && HttpGuard.isRemoteReaderUrl(it.url) }
+
+    /** Currently selected CarrelCast server source, or the first configured one. */
+    val activeCarrelCastSource: BookSourceConfig?
+        get() = carrelCastSources.firstOrNull { it.id == remote.activeCarrelCastSourceId }
+            ?: carrelCastSources.firstOrNull()
+
+    /** Active CarrelCast server URL (from Book Sources first, falling back to legacy Settings field). */
+    val effectiveRemoteReaderUrl: String
+        get() = activeCarrelCastSource?.url?.trim()?.trimEnd('/') ?: config.remoteReaderBase
+
+    /** Active CarrelCast Bearer token (from Book Sources first, falling back to legacy Settings field). */
+    val effectiveRemoteReaderToken: String
+        get() = activeCarrelCastSource?.secret?.trim() ?: config.remoteReaderToken.trim()
+
+    /** True when either a CarrelCast Book Source or legacy Remote Reader URL is configured. */
+    val effectiveRemoteReaderConfigured: Boolean
+        get() = HttpGuard.isRemoteReaderUrl(effectiveRemoteReaderUrl)
+
+    /** True when the paired X4 Pro is authorized and accepts existing `bmp` uploads. */
+    val canSendPreviewBmp: Boolean
+        get() = connected && authorized &&
+            (device?.uploadKinds.isNullOrEmpty() || "bmp" in device!!.uploadKinds)
 
     /** Supported USB-C ESP32-S3 readers currently attached to the phone. */
     val supportedUsbReaders: List<UsbReaderInfo>
@@ -546,6 +585,46 @@ data class UiState(
      * pairing is not permanent until then.
      */
     val awaitingSaveHostPrompt: Boolean get() = device?.state == "save_host_prompt"
+}
+
+/** Connection state of the interactive Remote Reader frame stream. */
+enum class RemoteStreamState {
+    DISCONNECTED,
+    CONNECTING,
+    LIVE,
+    HTTP_FALLBACK,
+    PAUSED_FOR_CAPTURE,
+    ERROR,
+}
+
+/** Result of the Settings "Test connection" probe against the Remote Reader bridge. */
+data class RemoteConnectionTest(
+    val testing: Boolean = false,
+    val ok: Boolean? = null,
+    val detail: String? = null,
+)
+
+/** State backing [dev.bluecarrel.app.ui.RemoteReaderScreen] (live frames stay on [MainViewModel.remoteFrame]). */
+data class RemoteReaderUiState(
+    val activeCarrelCastSourceId: String? = null,
+    val streamState: RemoteStreamState = RemoteStreamState.DISCONNECTED,
+    val streamError: String? = null,
+    val preview1Bit: Boolean = false,
+    val adbConnected: Boolean = false,
+    val serverMode: String = "idle",
+    val display: RemoteDisplayConfig = RemoteDisplayConfig(),
+    val apps: List<RemoteAppEntry> = emptyList(),
+    val activeCaptureJobId: String? = null,
+    val jobs: List<RemoteCachedJobState> = emptyList(),
+    val busy: Boolean = false,
+    val sendingPreviewBmp: Boolean = false,
+    val sendingPhoneCastBmp: Boolean = false,
+    val connectionTest: RemoteConnectionTest = RemoteConnectionTest(),
+) {
+    /** The active capture job, or the most recently active pulling job. */
+    val activeJob: RemoteCachedJobState?
+        get() = activeCaptureJobId?.let { id -> jobs.firstOrNull { it.jobId == id } }
+            ?: jobs.firstOrNull { it.pulling || it.isServerActive }
 }
 
 /** Prompts the user for a Readium LCP passphrase to unlock an imported or OPDS-fetched book. */
@@ -598,6 +677,9 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         const val OWNER_CRASH = "crash"
         const val OWNER_POWER_LOG = "power_log"
         const val OWNER_APP_UPDATE = "app_update"
+        const val OWNER_REMOTE_BMP = "remote_bmp"
+        const val OWNER_REMOTE_BCE = "remote_bce"
+        const val OWNER_PHONE_CAST_BMP = "phone_cast_bmp"
 
         /** How much of a fetched diagnostic the panel shows, and how much of it is decoded to find it. */
         const val DIAG_TAIL_LINES = 20
@@ -713,6 +795,99 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     private val bookSourceStore = BookSourceStore(File(app.filesDir, "book-sources.json"))
     private val localProgressStore = LocalProgressStore(File(app.filesDir, "local-progress.json"))
     private val lcpLicenseStore = LcpLicenseStore(File(app.filesDir, "lcp-licenses.json"))
+    private val remotePageCache = RemotePageCache(File(app.filesDir, "remote_pages"))
+    /** Live preview frame from the Remote Reader bridge; kept outside UiState so 4 fps frames do not recompose the whole scaffold. */
+    private val _remoteFrame = MutableStateFlow<Bitmap?>(null)
+    val remoteFrame: StateFlow<Bitmap?> = _remoteFrame.asStateFlow()
+    private val remoteStreamLock = Any()
+    private var remoteStreamSession: RemoteStreamSession? = null
+    private var remoteStreamSupervisor: Job? = null
+    private var remoteStreamRequested = false
+    private val readerPageDelivery: ReaderPageDelivery = object : ReaderPageDelivery {
+        override fun isReaderReady(): Boolean {
+            val s = _state.value
+            return s.connected && s.authorized
+        }
+
+        override fun supportsPagePack(): Boolean {
+            val s = _state.value
+            return "remote_pages" in s.readerFeatures ||
+                (s.device?.uploadKinds?.contains("remote_pages") == true)
+        }
+
+        override fun supportsBceBook(): Boolean {
+            val s = _state.value
+            val acceptsBook = s.device?.uploadKinds.isNullOrEmpty() ||
+                (s.device?.uploadKinds?.contains("book") == true)
+            return acceptsBook && (s.readerSupportsBceV1 || ble.supportsBceV1)
+        }
+
+        override suspend fun sendBceBook(
+            job: RemoteCachedJobState,
+            bceFile: File,
+            remoteFilename: String,
+        ): ReaderPageDelivery.DeliveryResult {
+            if (!isReaderReady()) {
+                return ReaderPageDelivery.DeliveryResult.ReaderOffline(
+                    "Encrypted .bce cached on phone — sends when X4 Pro connects"
+                )
+            }
+            if (!supportsBceBook()) {
+                return ReaderPageDelivery.DeliveryResult.FirmwarePending(
+                    "Encrypted .bce cached on phone — update X4 Pro firmware for bce_v1"
+                )
+            }
+            val label = "Sending \"${job.title}\" (.bce)"
+            val rate = RateMeter()
+            val gate = ProgressGate()
+            showTransfer(TransferProgress(label, 0, bceFile.length(), owner = OWNER_REMOTE_BCE))
+            return try {
+                traced<BleClient.UploadResult>("bce ${job.title.take(24)}", bytes = { it.bytes }) {
+                    ble.upload(
+                        file = bceFile,
+                        name = remoteFilename,
+                        kind = "book",
+                        replace = true,
+                    ) { sent, total ->
+                        val kbps = rate.kbps(sent)
+                        if (gate.due(sent, total)) {
+                            showTransfer(TransferProgress(label, sent, total, kbps, owner = OWNER_REMOTE_BCE))
+                        }
+                    }
+                }
+                endTransfer(OWNER_REMOTE_BCE) {
+                    it.copy(message = "Sent \"${job.title}\" to reader (/Books/$remoteFilename)")
+                }
+                ReaderPageDelivery.DeliveryResult.Sent(0)
+            } catch (e: Exception) {
+                endTransfer(OWNER_REMOTE_BCE)
+                val reason = "Send .bce failed: ${e.message ?: "BLE error"}"
+                if (!isReaderReady()) ReaderPageDelivery.DeliveryResult.ReaderOffline(reason)
+                else ReaderPageDelivery.DeliveryResult.Failed(reason)
+            }
+        }
+
+        override suspend fun sendPage(
+            job: RemoteCachedJobState,
+            pageIndex: Int,
+            pageFile: File,
+        ): ReaderPageDelivery.DeliveryResult {
+            if (!isReaderReady()) {
+                return ReaderPageDelivery.DeliveryResult.ReaderOffline(
+                    "Cached on phone (${job.phoneCachedPages} pages) — waiting for reader"
+                )
+            }
+            if (!supportsPagePack()) {
+                return ReaderPageDelivery.DeliveryResult.FirmwarePending(
+                    "Cached on phone (${job.phoneCachedPages} pages) — ready for reader sync"
+                )
+            }
+            // Reserved for future X4 Pro firmware implementing the `remote_pages` upload kind.
+            return ReaderPageDelivery.DeliveryResult.FirmwarePending(
+                "Cached on phone (${job.phoneCachedPages} pages) — ready for reader sync"
+            )
+        }
+    }
     /** Pending OAuth 2.0 PKCE session: (sourceId, type, clientId, codeVerifier, state). */
     private var pendingOAuthSession: PendingOAuthSession? = null
     /** Declared with the other stores, above init: init reads the cached app-update check. */
@@ -927,25 +1102,36 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         superviseLink()
         pollFirmware()
         checkAppUpdateOnLaunch()
+        viewModelScope.launch {
+            remotePageCache.jobs.collect { cachedJobs ->
+                _state.update { s -> s.copy(remote = s.remote.copy(jobs = cachedJobs)) }
+            }
+        }
 
         viewModelScope.launch {
+            runCatching { remotePageCache.reloadFromDisk() }
             val identity = pairingStore.load()
             // Read first, THEN copy. `_state.value.copy(x = suspendingCall())` takes
             // its snapshot before the call suspends, and writing it back would undo
             // whatever changed in the meantime.
             val config = settings.config.first()
+            val storedPubKey = runCatching { settings.loadPairedDevicePubKey() }.getOrNull()
             val storedName = runCatching { pairingStore.deviceName.first() }.getOrDefault("")
             val sources = withContext(Dispatchers.IO) { bookSourceStore.list() }
-            val defaultSourceId = if (config.serverConfigured || sources.isEmpty()) "cwa" else sources.first().id
+            val catalogSources = sources.filter { it.type != BookSourceType.CARRELCAST }
+            val defaultSourceId = if (config.serverConfigured || catalogSources.isEmpty()) "cwa" else catalogSources.first().id
+            val defaultCarrelCastId = sources.firstOrNull { it.type == BookSourceType.CARRELCAST }?.id
             _state.value = _state.value.copy(
                 config = config,
                 deviceName = storedName,
+                readerDevicePubKey = storedPubKey,
                 permissionsGranted = BlePermissions.granted(getApplication()),
                 pairing = if (identity != null) PairingState.TRUSTED else PairingState.UNPAIRED,
                 hasStoredPairing = identity != null,
                 storedHostId = identity?.hostId,
                 bookSources = sources,
                 activeStoreSourceId = defaultSourceId,
+                remote = _state.value.remote.copy(activeCarrelCastSourceId = defaultCarrelCastId),
             )
             // Unless a sync has already finished since launch.
             runCatching { lastSyncStore.load() }.getOrNull()?.let { saved ->
@@ -1209,9 +1395,29 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             _state.value = _state.value.copy(message = it)
             return@launch
         }
+        val prev = _state.value.config
+        val remoteChanged = prev.remoteReaderBase != c.remoteReaderBase ||
+            prev.remoteReaderToken.trim() != c.remoteReaderToken.trim()
         settings.save(c)
         _state.value = _state.value.copy(config = c, message = "Settings saved")
-        refresh()
+        if (remoteChanged) {
+            if (!c.remoteReaderConfigured) {
+                stopRemoteStream(pausedForCapture = false)
+                _remoteFrame.value = null
+            } else if (_state.value.tab == AppTab.REMOTE) {
+                refreshRemoteStatus(silent = true)
+                startRemoteStream()
+            }
+        }
+        if (prev.base != c.base || prev.username != c.username || prev.password != c.password || c.serverConfigured) {
+            refresh()
+        }
+    }
+
+    fun setEncryptBooksForReader(enabled: Boolean) = viewModelScope.launch {
+        val next = _state.value.config.copy(encryptBooksForReader = enabled)
+        settings.save(next)
+        _state.update { it.copy(config = next) }
     }
 
     fun dismissRemoveOpenPrompt() {
@@ -1650,6 +1856,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             refreshCatalogueIfStale()
             checkFirmwareOnConnect()
             resumeInterruptedFirmware()
+            flushRemoteReaderQueue()
         }
     }
 
@@ -1982,6 +2189,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             )
         }
         runCatching { pairingStore.clear() }
+        runCatching { settings.setPairedDevicePubKey(null) }
         ReaderPresence.unregister(getApplication())
         ble.disconnect()
         invalidateReaderListing()
@@ -1990,6 +2198,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         _state.value = _state.value.copy(
             hasStoredPairing = false,
             storedHostId = null,
+            readerDevicePubKey = null,
             authorized = false,
             pairing = PairingState.UNPAIRED,
             link = LinkStatus(LinkStage.IDLE),
@@ -3154,10 +3363,16 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     private fun rememberAboutFeatures(about: JSONObject) {
-        val arr = about.optJSONArray("features")
-        val features = if (arr == null) emptySet()
-        else (0 until arr.length()).mapNotNull { arr.optString(it).ifBlank { null } }.toSet()
+        val features = BleClient.parseAboutFeatures(about)
         aboutFeatures = features
+        ble.setAboutCapabilities(about)
+        val pubKey = BleClient.parseAboutDevicePubKey(about)
+        if (pubKey != null) {
+            if (_state.value.readerDevicePubKey != pubKey) {
+                _state.update { it.copy(readerDevicePubKey = pubKey) }
+            }
+            viewModelScope.launch { runCatching { settings.setPairedDevicePubKey(pubKey) } }
+        }
         if (_state.value.readerFeatures != features) _state.value = _state.value.copy(readerFeatures = features)
         // How often the reader comes back while a book is open. Kept so the UI can
         // say what a parked reader is doing rather than reporting it as offline;
@@ -3182,6 +3397,9 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             val psm = l2cap.optInt("psm", 0)
             val sdu = l2cap.optInt("mtu", 0)
             if (psm > 0 && sdu > 0) viewModelScope.launch { ble.openL2cap(psm, sdu) }
+        }
+        if (BleClient.FEATURE_BCE_V1 in features) {
+            flushRemoteReaderQueue()
         }
     }
 
@@ -4508,32 +4726,71 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             // The Calibre UUID rides with the book where the reader keeps it, so the
             // book can be matched to Calibre again whatever its filename becomes.
             val calibreUuid = calibreUuidOrNull(row.book.progressKey)?.takeIf { readerHasFeature(BOOK_UUID) }
-            val traceName = "book " + row.book.title.take(24)
-            try {
-                traced<BleClient.UploadResult>(
-                    traceName,
-                    bytes = { it.bytes },
-                    note = { if (it.positionApplied) "with position" else "" },
-                ) {
-                    ble.upload(
-                        target,
-                        row.book.filename,
-                        replace = replacing,
-                        position = owedHere?.positionJson(positionStamp),
-                        calibreUuid = calibreUuid,
-                        onProgress = onProgress,
+            val readerPubKey = _state.value.readerDevicePubKey ?: ble.devicePubKey
+            val encryptToBce = c.encryptBooksForReader &&
+                row.book.filename.endsWith(".epub", ignoreCase = true) &&
+                !row.book.isLcp &&
+                !readerPubKey.isNullOrBlank() &&
+                BceEncryptor.isValidRecipientPubKeyHex(readerPubKey) &&
+                readerHasFeature(BleClient.FEATURE_BCE_V1)
+            val tempBceFile = if (encryptToBce) {
+                File(getApplication<Application>().cacheDir, "bce_${System.nanoTime()}.bce")
+            } else null
+            val uploadFile: File
+            val uploadName: String
+            if (tempBceFile != null && readerPubKey != null) {
+                showTransfer(TransferProgress("Encrypting \"${row.book.title}\" (.bce)…", 0, target.length(), owner = owner))
+                withContext(Dispatchers.Default) {
+                    BceEncryptor.encryptEpubFile(
+                        recipientPubKeyHex = readerPubKey,
+                        inputEpub = target,
+                        outputBce = tempBceFile,
+                        title = row.book.title,
+                        author = row.book.author,
                     )
                 }
-            } catch (e: BleClient.BleException) {
-                // The reader refuses the whole send over a position it cannot take.
-                // The book matters more: send it bare, and the position sync delivers.
-                if (positionStamp == 0L || e.code != "invalid position") throw e
-                positionStamp = 0L
-                gate = ProgressGate()
-                meter = RateMeter()
-                traced<BleClient.UploadResult>(traceName, bytes = { it.bytes }) {
-                    ble.upload(target, row.book.filename, replace = replacing, calibreUuid = calibreUuid, onProgress = onProgress)
+                uploadFile = tempBceFile
+                uploadName = row.book.filename.replace(Regex("\\.epub$", RegexOption.IGNORE_CASE), ".bce")
+                showTransfer(TransferProgress(sending, 0, uploadFile.length(), owner = owner))
+            } else {
+                uploadFile = target
+                uploadName = row.book.filename
+            }
+            val traceName = "book " + row.book.title.take(24)
+            try {
+                try {
+                    traced<BleClient.UploadResult>(
+                        traceName,
+                        bytes = { it.bytes },
+                        note = {
+                            listOfNotNull(
+                                if (tempBceFile != null) "bce1" else null,
+                                if (it.positionApplied) "with position" else null,
+                            ).joinToString(" ")
+                        },
+                    ) {
+                        ble.upload(
+                            uploadFile,
+                            uploadName,
+                            replace = replacing,
+                            position = owedHere?.positionJson(positionStamp),
+                            calibreUuid = calibreUuid,
+                            onProgress = onProgress,
+                        )
+                    }
+                } catch (e: BleClient.BleException) {
+                    // The reader refuses the whole send over a position it cannot take.
+                    // The book matters more: send it bare, and the position sync delivers.
+                    if (positionStamp == 0L || e.code != "invalid position") throw e
+                    positionStamp = 0L
+                    gate = ProgressGate()
+                    meter = RateMeter()
+                    traced<BleClient.UploadResult>(traceName, bytes = { it.bytes }) {
+                        ble.upload(uploadFile, uploadName, replace = replacing, calibreUuid = calibreUuid, onProgress = onProgress)
+                    }
                 }
+            } finally {
+                tempBceFile?.delete()
             }
         }
 
@@ -6711,6 +6968,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             _state.value.transfer != null ||
             _state.value.usbFlashProgress != null ||
             _state.value.usbPairingInProgress ||
+            remotePageCache.hasActivePull ||
             // The reader reboots mid-install; the watch must outlive the dropped link.
             _state.value.firmwareProgress?.phase == FirmwarePhase.INSTALLING
 
@@ -6725,6 +6983,30 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     fun addBookSource(config: BookSourceConfig) = viewModelScope.launch {
         val updated = withContext(Dispatchers.IO) { bookSourceStore.upsert(config) }
+        if (config.type == BookSourceType.CARRELCAST) {
+            _state.update { s ->
+                s.copy(
+                    bookSources = updated,
+                    remote = s.remote.copy(activeCarrelCastSourceId = config.id),
+                    message = "Saved CarrelCast server \"${config.name}\"",
+                )
+            }
+            // Mirror into legacy Config fields when blank for smooth backward compatibility.
+            val curCfg = _state.value.config
+            if (curCfg.remoteReaderUrl.isBlank() && HttpGuard.isRemoteReaderUrl(config.url)) {
+                val mirrored = curCfg.copy(
+                    remoteReaderUrl = config.url.trim().trimEnd('/'),
+                    remoteReaderToken = config.secret.trim(),
+                )
+                settings.save(mirrored)
+                _state.update { it.copy(config = mirrored) }
+            }
+            if (_state.value.tab == AppTab.REMOTE) {
+                refreshRemoteStatus(silent = true)
+                startRemoteStream()
+            }
+            return@launch
+        }
         _state.update { s ->
             val nextActive = if (!s.config.serverConfigured && s.activeStoreSourceId == "cwa") config.id else s.activeStoreSourceId
             s.copy(
@@ -6739,21 +7021,61 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun removeBookSource(sourceId: String) = viewModelScope.launch {
+        val removed = _state.value.bookSources.firstOrNull { it.id == sourceId }
         val updated = withContext(Dispatchers.IO) { bookSourceStore.remove(sourceId) }
+        val catalogSources = updated.filter { it.type != BookSourceType.CARRELCAST }
+        val remainingCarrelCast = updated.filter { it.type == BookSourceType.CARRELCAST }
         _state.update { s ->
             val nextActive = if (s.activeStoreSourceId == sourceId) {
-                if (s.config.serverConfigured || updated.isEmpty()) "cwa" else updated.first().id
+                if (s.config.serverConfigured || catalogSources.isEmpty()) "cwa" else catalogSources.first().id
             } else s.activeStoreSourceId
+            val nextCarrelId = if (s.remote.activeCarrelCastSourceId == sourceId) {
+                remainingCarrelCast.firstOrNull()?.id
+            } else s.remote.activeCarrelCastSourceId
             s.copy(
                 bookSources = updated,
                 activeStoreSourceId = nextActive,
+                remote = s.remote.copy(activeCarrelCastSourceId = nextCarrelId),
                 externalBooks = if (s.activeStoreSourceId == sourceId) emptyList() else s.externalBooks,
                 externalNav = if (s.activeStoreSourceId == sourceId) emptyList() else s.externalNav,
                 externalNavStack = if (s.activeStoreSourceId == sourceId) emptyList() else s.externalNavStack,
                 message = "Removed book source",
             )
         }
-        if (_state.value.activeStoreSourceId != "cwa") browseExternalSource()
+        if (removed?.type == BookSourceType.CARRELCAST) {
+            if (!_state.value.effectiveRemoteReaderConfigured) {
+                stopRemoteStream(pausedForCapture = false)
+                _remoteFrame.value = null
+            } else if (_state.value.tab == AppTab.REMOTE) {
+                refreshRemoteStatus(silent = true)
+                startRemoteStream()
+            }
+        } else if (_state.value.activeStoreSourceId != "cwa") {
+            browseExternalSource()
+        }
+    }
+
+    fun selectCarrelCastSource(sourceId: String) {
+        val target = _state.value.bookSources.firstOrNull {
+            it.id == sourceId && it.type == BookSourceType.CARRELCAST
+        } ?: return
+        _state.update { s ->
+            s.copy(
+                remote = s.remote.copy(
+                    activeCarrelCastSourceId = target.id,
+                    streamError = null,
+                )
+            )
+        }
+        if (_state.value.tab == AppTab.REMOTE) {
+            refreshRemoteStatus(silent = true)
+            startRemoteStream()
+        }
+    }
+
+    fun openCarrelCastSource(sourceId: String) {
+        selectCarrelCastSource(sourceId)
+        setTab(AppTab.REMOTE)
     }
 
     private fun opdsClientFor(src: BookSourceConfig): GenericOpdsClient = GenericOpdsClient(
@@ -6771,6 +7093,11 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     )
 
     fun selectStoreSource(sourceId: String) {
+        val chosen = _state.value.bookSources.firstOrNull { it.id == sourceId }
+        if (chosen?.type == BookSourceType.CARRELCAST) {
+            openCarrelCastSource(sourceId)
+            return
+        }
         if (_state.value.activeStoreSourceId == sourceId && sourceId != "cwa" && _state.value.externalBooks.isNotEmpty()) return
         _state.update {
             it.copy(
@@ -6795,9 +7122,14 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     fun browseExternalSource(navUrl: String? = null, pushBreadcrumb: Boolean = false) = viewModelScope.launch {
         val srcId = _state.value.activeStoreSourceId
         val src = _state.value.bookSources.firstOrNull { it.id == srcId } ?: return@launch
+        if (src.type == BookSourceType.CARRELCAST) {
+            openCarrelCastSource(src.id)
+            return@launch
+        }
         _state.update { it.copy(externalLoading = true, externalError = null) }
         try {
             when (src.type) {
+                BookSourceType.CARRELCAST -> Unit
                 BookSourceType.OPDS -> {
                     val targetUrl = navUrl ?: src.url
                     val page = opdsClientFor(src).fetch(targetUrl)
@@ -7761,12 +8093,655 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         return uri.lastPathSegment?.substringAfterLast('/')?.ifBlank { null } ?: "book.epub"
     }
 
+    // =========================================================================
+    // Remote Reader (Unraid bridge live stream, text sizing, capture & cache)
+    // =========================================================================
+
+    private fun remoteClientOrNull(
+        url: String = _state.value.effectiveRemoteReaderUrl,
+        token: String = _state.value.effectiveRemoteReaderToken,
+    ): RemoteReaderClient? {
+        if (!HttpGuard.isRemoteReaderUrl(url)) return null
+        return runCatching { RemoteReaderClient(http, url, token) }.getOrNull()
+    }
+
+    fun remoteThumbnailFile(jobId: String): File? = remotePageCache.thumbnailFile(jobId)
+
+    fun clearRemoteConnectionTest() {
+        _state.update { s -> s.copy(remote = s.remote.copy(connectionTest = RemoteConnectionTest())) }
+    }
+
+    fun testRemoteReaderConnection(url: String, token: String) = viewModelScope.launch {
+        val trimmed = url.trim().trimEnd('/')
+        if (trimmed.isBlank()) {
+            _state.update { s ->
+                s.copy(remote = s.remote.copy(connectionTest = RemoteConnectionTest(ok = false, detail = "Enter a bridge URL first")))
+            }
+            return@launch
+        }
+        if (!HttpGuard.isRemoteReaderUrl(trimmed)) {
+            _state.update { s ->
+                s.copy(remote = s.remote.copy(connectionTest = RemoteConnectionTest(ok = false, detail = REMOTE_URL_REQUIRED)))
+            }
+            return@launch
+        }
+        _state.update { s ->
+            s.copy(remote = s.remote.copy(connectionTest = RemoteConnectionTest(testing = true, detail = "Testing connection…")))
+        }
+        val res = runCatching { RemoteReaderClient(http, trimmed, token).health() }
+        res.fold(
+            onSuccess = { h ->
+                val adb = if (h.adbConnected) "ADB connected" else "ADB offline"
+                val detail = "Connected · $adb · ${h.display.width}×${h.display.height} @ ${h.display.dpi} dpi (${h.mode})"
+                _state.update { s ->
+                    s.copy(
+                        remote = s.remote.copy(
+                            adbConnected = h.adbConnected,
+                            serverMode = h.mode,
+                            display = h.display,
+                            connectionTest = RemoteConnectionTest(testing = false, ok = h.ok, detail = detail),
+                        )
+                    )
+                }
+            },
+            onFailure = { e ->
+                _state.update { s ->
+                    s.copy(
+                        remote = s.remote.copy(
+                            connectionTest = RemoteConnectionTest(
+                                testing = false,
+                                ok = false,
+                                detail = e.message ?: "Connection failed",
+                            )
+                        )
+                    )
+                }
+            },
+        )
+    }
+
+    fun refreshRemoteStatus(silent: Boolean = false) = viewModelScope.launch {
+        val client = remoteClientOrNull()
+        if (client == null) {
+            runCatching { remotePageCache.reloadFromDisk() }
+            return@launch
+        }
+        if (!silent) {
+            _state.update { s -> s.copy(remote = s.remote.copy(busy = true)) }
+        }
+        val result = runCatching { client.status() }
+        result.fold(
+            onSuccess = { st ->
+                remotePageCache.reloadFromDisk()
+                val mergedJobs = buildList {
+                    addAll(st.jobs)
+                    st.activeCapture?.let { active ->
+                        if (none { it.jobId == active.jobId }) add(active)
+                    }
+                }
+                remotePageCache.mergeServerJobs(mergedJobs)
+                val activeId = st.activeCapture?.jobId
+                _state.update { s ->
+                    s.copy(
+                        remote = s.remote.copy(
+                            adbConnected = st.adbConnected,
+                            serverMode = st.mode,
+                            display = st.display,
+                            apps = st.apps,
+                            activeCaptureJobId = activeId ?: s.remote.activeCaptureJobId,
+                            busy = false,
+                            streamError = if (s.remote.streamState == RemoteStreamState.ERROR) null else s.remote.streamError,
+                        )
+                    )
+                }
+                // If the server is actively capturing and phone isn't pulling yet, attach pull automatically.
+                val active = st.activeCapture
+                if (active != null && !active.complete && !active.status.equals("paused", ignoreCase = true)) {
+                    remotePageCache.startPull(
+                        scope = viewModelScope,
+                        jobId = active.jobId,
+                        source = ClientRemotePageSource(client),
+                        onPagesPulled = { flushRemoteReaderQueue() },
+                    )
+                }
+            },
+            onFailure = { e ->
+                _state.update { s ->
+                    s.copy(
+                        remote = s.remote.copy(
+                            busy = false,
+                            streamError = e.message ?: "Remote bridge unreachable",
+                        ),
+                        message = if (silent) s.message else "Remote bridge: ${e.message}",
+                    )
+                }
+            },
+        )
+    }
+
+    fun startRemoteStream() {
+        val client = remoteClientOrNull() ?: return
+        synchronized(remoteStreamLock) {
+            remoteStreamRequested = true
+            remoteStreamSupervisor?.cancel()
+            remoteStreamSession?.close()
+            remoteStreamSession = null
+        }
+        val preview1bit = _state.value.remote.preview1Bit
+        _state.update { s ->
+            s.copy(
+                remote = s.remote.copy(
+                    streamState = RemoteStreamState.CONNECTING,
+                    streamError = null,
+                )
+            )
+        }
+
+        val supervisor = viewModelScope.launch(Dispatchers.IO) {
+            var attempt = 0
+            while (isActive && synchronized(remoteStreamLock) { remoteStreamRequested }) {
+                val activeClient = remoteClientOrNull() ?: break
+                val want1Bit = _state.value.remote.preview1Bit
+                val closedSignal = CompletableDeferred<String?>()
+
+                val session = activeClient.openStream(
+                    scope = viewModelScope,
+                    preview1bit = want1Bit,
+                    fps = 4,
+                    quality = 75,
+                    onOpen = {
+                        attempt = 0
+                        _state.update { s ->
+                            s.copy(
+                                remote = s.remote.copy(
+                                    streamState = RemoteStreamState.LIVE,
+                                    streamError = null,
+                                )
+                            )
+                        }
+                    },
+                    onFrame = { bmp ->
+                        _remoteFrame.value = bmp
+                        if (_state.value.remote.streamState != RemoteStreamState.LIVE) {
+                            _state.update { s ->
+                                s.copy(
+                                    remote = s.remote.copy(
+                                        streamState = RemoteStreamState.LIVE,
+                                        streamError = null,
+                                    )
+                                )
+                            }
+                        }
+                    },
+                    onClosed = { reason ->
+                        closedSignal.complete(reason)
+                    },
+                )
+                synchronized(remoteStreamLock) {
+                    if (!remoteStreamRequested) {
+                        session.close()
+                        return@launch
+                    }
+                    remoteStreamSession = session
+                }
+
+                // Wait until the WebSocket closes or fails.
+                val reason = try {
+                    closedSignal.await()
+                } finally {
+                    synchronized(remoteStreamLock) {
+                        if (remoteStreamSession === session) remoteStreamSession = null
+                    }
+                    session.close()
+                }
+
+                if (!isActive || !synchronized(remoteStreamLock) { remoteStreamRequested }) break
+
+                attempt++
+                // Fallback to single-frame HTTP polling while backing off before WS reconnect.
+                val fallbackBmp = runCatching { activeClient.fetchFrameBitmap(want1Bit) }.getOrNull()
+                if (fallbackBmp != null) {
+                    _remoteFrame.value = fallbackBmp
+                    _state.update { s ->
+                        s.copy(
+                            remote = s.remote.copy(
+                                streamState = RemoteStreamState.HTTP_FALLBACK,
+                                streamError = reason ?: "Live WebSocket unavailable — using HTTP snapshots",
+                            )
+                        )
+                    }
+                } else {
+                    _state.update { s ->
+                        s.copy(
+                            remote = s.remote.copy(
+                                streamState = RemoteStreamState.ERROR,
+                                streamError = reason ?: "Disconnected from Remote Reader bridge",
+                            )
+                        )
+                    }
+                }
+
+                val backoffMs = (1_500L * attempt).coerceAtMost(5_000L)
+                delay(backoffMs)
+            }
+        }
+        synchronized(remoteStreamLock) {
+            remoteStreamSupervisor = supervisor
+        }
+        // Keep preview1bit parameter referenced cleanly even if immediate reconnect happens.
+        if (preview1bit != _state.value.remote.preview1Bit) {
+            startRemoteStream()
+        }
+    }
+
+    fun stopRemoteStream(pausedForCapture: Boolean = false) {
+        synchronized(remoteStreamLock) {
+            remoteStreamRequested = false
+            remoteStreamSupervisor?.cancel()
+            remoteStreamSupervisor = null
+            remoteStreamSession?.close()
+            remoteStreamSession = null
+        }
+        _state.update { s ->
+            s.copy(
+                remote = s.remote.copy(
+                    streamState = if (pausedForCapture) RemoteStreamState.PAUSED_FOR_CAPTURE
+                    else RemoteStreamState.DISCONNECTED,
+                )
+            )
+        }
+    }
+
+    fun setRemotePreview1Bit(enabled: Boolean) {
+        if (_state.value.remote.preview1Bit == enabled) return
+        _state.update { s -> s.copy(remote = s.remote.copy(preview1Bit = enabled)) }
+        val wasStreaming = synchronized(remoteStreamLock) { remoteStreamRequested }
+        if (wasStreaming) {
+            startRemoteStream()
+        }
+    }
+
+    fun sendRemoteInput(input: RemoteInput) = viewModelScope.launch {
+        val sentOverWs = synchronized(remoteStreamLock) { remoteStreamSession?.sendInput(input) == true }
+        if (sentOverWs) return@launch
+        val client = remoteClientOrNull() ?: return@launch
+        val res = runCatching { client.sendInput(input) }
+        res.onFailure { e ->
+            _state.update { s -> s.copy(message = "Input failed: ${e.message}") }
+        }
+        // If we are in HTTP fallback mode, pull an updated frame right after input.
+        if (_state.value.remote.streamState == RemoteStreamState.HTTP_FALLBACK) {
+            delay(250L)
+            runCatching { client.fetchFrameBitmap(_state.value.remote.preview1Bit) }
+                .getOrNull()
+                ?.let { _remoteFrame.value = it }
+        }
+    }
+
+    fun setRemoteTextSize(
+        fontScale: Float? = null,
+        dpi: Int? = null,
+        action: String? = null,
+    ) = viewModelScope.launch {
+        val client = remoteClientOrNull() ?: return@launch
+        _state.update { s -> s.copy(remote = s.remote.copy(busy = true)) }
+        val res = runCatching { client.setTextSize(fontScale = fontScale, dpi = dpi, action = action) }
+        res.fold(
+            onSuccess = { disp ->
+                _state.update { s -> s.copy(remote = s.remote.copy(display = disp, busy = false)) }
+                if (_state.value.remote.streamState == RemoteStreamState.HTTP_FALLBACK) {
+                    delay(200L)
+                    runCatching { client.fetchFrameBitmap(_state.value.remote.preview1Bit) }
+                        .getOrNull()
+                        ?.let { _remoteFrame.value = it }
+                }
+            },
+            onFailure = { e ->
+                _state.update { s ->
+                    s.copy(
+                        remote = s.remote.copy(busy = false),
+                        message = "Text size failed: ${e.message}",
+                    )
+                }
+            },
+        )
+    }
+
+    fun setRemoteDisplayProfile(profile: RemoteDisplayProfile) = viewModelScope.launch {
+        val client = remoteClientOrNull() ?: return@launch
+        _state.update { s -> s.copy(remote = s.remote.copy(busy = true)) }
+        val res = runCatching { client.setDisplayProfile(profile.width, profile.height, profile.dpi) }
+        res.fold(
+            onSuccess = { disp ->
+                _state.update { s ->
+                    s.copy(
+                        remote = s.remote.copy(display = disp, busy = false),
+                        message = "Profile set to ${profile.label}",
+                    )
+                }
+            },
+            onFailure = { e ->
+                _state.update { s ->
+                    s.copy(
+                        remote = s.remote.copy(busy = false),
+                        message = "Profile switch failed: ${e.message}",
+                    )
+                }
+            },
+        )
+    }
+
+    fun startRemoteCapture(
+        title: String? = null,
+        author: String? = null,
+        paceMs: Int = 900,
+        maxPages: Int = 500,
+        turnMethod: String = RemoteReaderProtocol.TURN_TAP_RIGHT,
+        renderMode: String = RemoteReaderProtocol.RENDER_MODE_TEXT,
+    ) = viewModelScope.launch {
+        val client = remoteClientOrNull()
+        if (client == null) {
+            _state.update { s -> s.copy(message = "Configure a CarrelCast server in Book Sources or Settings") }
+            return@launch
+        }
+        // Pause interactive stream cleanly before starting continuous capture mode.
+        stopRemoteStream(pausedForCapture = true)
+        _state.update { s -> s.copy(remote = s.remote.copy(busy = true)) }
+        val recipientPubKey = _state.value.readerDevicePubKey ?: ble.devicePubKey
+        val res = runCatching {
+            client.startCapture(
+                title = title?.trim()?.takeIf { it.isNotEmpty() },
+                author = author?.trim()?.takeIf { it.isNotEmpty() },
+                paceMs = paceMs,
+                maxPages = maxPages,
+                turnMethod = turnMethod,
+                recipientPubKey = recipientPubKey,
+                renderMode = renderMode,
+            )
+        }
+        res.fold(
+            onSuccess = { job ->
+                remotePageCache.registerStartedJob(job)
+                _state.update { s ->
+                    s.copy(
+                        remote = s.remote.copy(
+                            activeCaptureJobId = job.jobId,
+                            serverMode = "capturing",
+                            busy = false,
+                        ),
+                        message = if (recipientPubKey != null) {
+                            "Capturing \"${job.title}\" (BCE1 encrypted for X4 Pro)…"
+                        } else {
+                            "Capturing \"${job.title}\" to phone cache…"
+                        },
+                    )
+                }
+                remotePageCache.startPull(
+                    scope = viewModelScope,
+                    jobId = job.jobId,
+                    source = ClientRemotePageSource(client),
+                    onPagesPulled = { flushRemoteReaderQueue() },
+                )
+            },
+            onFailure = { e ->
+                _state.update { s ->
+                    s.copy(
+                        remote = s.remote.copy(busy = false),
+                        message = "Start capture failed: ${e.message}",
+                    )
+                }
+            },
+        )
+    }
+
+    fun sendCachedBceToReader(jobId: String) = viewModelScope.launch {
+        val s = _state.value
+        if (!s.connected || !s.authorized) {
+            _state.update { it.copy(message = "Connect your paired X4 Pro reader first") }
+            return@launch
+        }
+        remotePageCache.markBcePendingResend(jobId)
+        flushRemoteReaderQueue()
+    }
+
+    // --------------------------------------------------------- Phone Cast (local apps)
+
+    fun capturePhoneCastSingleFrame(targetPackage: String, direction: Int = 0) = viewModelScope.launch {
+        val svc = PhoneCastService.instance
+        if (svc == null) {
+            _state.update { it.copy(message = "Enable Screen Capture in Phone Cast first") }
+            return@launch
+        }
+        val packed = svc.turnPageAndCapture(targetPackage = targetPackage, direction = direction)
+        if (packed == null) {
+            val err = PhoneCastService.state.value.error
+            if (!err.isNullOrBlank()) _state.update { it.copy(message = err) }
+        }
+    }
+
+    fun sendPhoneCastFrameAsBmp() = viewModelScope.launch {
+        val s = _state.value
+        if (!s.canSendPreviewBmp) {
+            _state.update { it.copy(message = "Connect an authorized X4 Pro reader first") }
+            return@launch
+        }
+        val packed = PhoneCastService.latestPacked1Bit.value
+        if (packed == null) {
+            _state.update { it.copy(message = "Capture a Phone Cast frame first") }
+            return@launch
+        }
+        _state.update { it.copy(remote = it.remote.copy(sendingPhoneCastBmp = true)) }
+        try {
+            val bmpBytes = withContext(Dispatchers.Default) {
+                PhoneCastFrameProcessor.packed1BitToBmpBytes(packed)
+            }
+            val label = "Sending Phone Cast BMP"
+            val rate = RateMeter()
+            val gate = ProgressGate()
+            showTransfer(TransferProgress(label, 0, bmpBytes.size.toLong(), owner = OWNER_PHONE_CAST_BMP))
+            ble.uploadBytes(
+                data = bmpBytes,
+                kind = "bmp",
+                name = "phone_cast.bmp",
+            ) { sent, total ->
+                val kbps = rate.kbps(sent)
+                if (gate.due(sent, total)) {
+                    showTransfer(TransferProgress(label, sent, total, kbps, owner = OWNER_PHONE_CAST_BMP))
+                }
+            }
+            endTransfer(OWNER_PHONE_CAST_BMP) {
+                it.copy(message = "Sent Phone Cast frame to reader (/Pictures/phone_cast.bmp)")
+            }
+        } catch (e: Exception) {
+            endTransfer(OWNER_PHONE_CAST_BMP) { it.copy(message = "Send Phone Cast BMP failed: ${e.message}") }
+        } finally {
+            _state.update { it.copy(remote = it.remote.copy(sendingPhoneCastBmp = false)) }
+        }
+    }
+
+    fun startPhoneCastBatchCapture(
+        targetPackage: String,
+        title: String,
+        maxPages: Int = 200,
+        paceMs: Long = 1_200L,
+        useCurtain: Boolean = true,
+    ) {
+        val svc = PhoneCastService.instance
+        if (svc == null) {
+            _state.update { it.copy(message = "Enable Screen Capture in Phone Cast first") }
+            return
+        }
+        val pubKey = _state.value.readerDevicePubKey ?: ble.devicePubKey
+        if (pubKey.isNullOrBlank() || !BceEncryptor.isValidRecipientPubKeyHex(pubKey)) {
+            _state.update { it.copy(message = "Connect your X4 Pro once so its BCE1 device key is saved") }
+            return
+        }
+        svc.startBatchCaptureToBce(
+            targetPackage = targetPackage,
+            title = title,
+            recipientPubKeyHex = pubKey,
+            maxPages = maxPages,
+            paceMs = paceMs,
+            useCurtain = useCurtain,
+            onComplete = { result ->
+                remotePageCache.registerLocalBceBook(
+                    jobId = result.jobId,
+                    title = result.title,
+                    width = result.width,
+                    height = result.height,
+                    pageCount = result.pageCount,
+                    bceBytes = result.bceBytes,
+                    thumbnailPng = result.thumbnailPng,
+                )
+                _state.update {
+                    it.copy(message = "Encrypted \"${result.title}\" (${result.pageCount} pages) into .bce")
+                }
+                flushRemoteReaderQueue()
+            },
+        )
+    }
+
+    fun stopPhoneCastBatchCapture() {
+        PhoneCastService.instance?.stopBatchCapture()
+    }
+
+    fun pauseRemoteCapture(jobId: String) = viewModelScope.launch {
+        val client = remoteClientOrNull()
+        if (client != null) {
+            runCatching { client.pauseCapture(jobId) }.onFailure { e ->
+                _state.update { s -> s.copy(message = "Pause failed: ${e.message}") }
+            }
+        }
+        remotePageCache.pausePull(jobId)
+        refreshRemoteStatus(silent = true)
+    }
+
+    fun resumeRemoteCapture(jobId: String) = viewModelScope.launch {
+        val client = remoteClientOrNull() ?: return@launch
+        stopRemoteStream(pausedForCapture = true)
+        val res = runCatching { client.resumeCapture(jobId) }
+        res.onFailure { e ->
+            _state.update { s -> s.copy(message = "Resume failed: ${e.message}") }
+        }
+        _state.update { s ->
+            s.copy(remote = s.remote.copy(activeCaptureJobId = jobId, serverMode = "capturing"))
+        }
+        remotePageCache.startPull(
+            scope = viewModelScope,
+            jobId = jobId,
+            source = ClientRemotePageSource(client),
+            onPagesPulled = { flushRemoteReaderQueue() },
+        )
+    }
+
+    fun stopRemoteCapture(jobId: String? = _state.value.remote.activeCaptureJobId) = viewModelScope.launch {
+        val client = remoteClientOrNull()
+        if (client != null) {
+            runCatching { client.stopCapture(jobId) }.onFailure { e ->
+                _state.update { s -> s.copy(message = "Stop failed: ${e.message}") }
+            }
+        }
+        if (jobId != null) {
+            remotePageCache.stopPull(jobId, serverStatus = "stopped")
+        }
+        _state.update { s ->
+            s.copy(
+                remote = s.remote.copy(
+                    activeCaptureJobId = if (s.remote.activeCaptureJobId == jobId) null else s.remote.activeCaptureJobId,
+                    serverMode = "idle",
+                )
+            )
+        }
+        refreshRemoteStatus(silent = true)
+    }
+
+    fun pullRemoteJob(jobId: String) = viewModelScope.launch {
+        val client = remoteClientOrNull() ?: return@launch
+        remotePageCache.startPull(
+            scope = viewModelScope,
+            jobId = jobId,
+            source = ClientRemotePageSource(client),
+            onPagesPulled = { flushRemoteReaderQueue() },
+        )
+    }
+
+    fun deleteRemoteJob(jobId: String, alsoDeleteOnServer: Boolean = true) = viewModelScope.launch {
+        if (alsoDeleteOnServer) {
+            remoteClientOrNull()?.let { client ->
+                runCatching { client.deleteJob(jobId) }
+            }
+        }
+        remotePageCache.deleteLocalJob(jobId)
+        _state.update { s ->
+            s.copy(
+                remote = s.remote.copy(
+                    activeCaptureJobId = if (s.remote.activeCaptureJobId == jobId) null else s.remote.activeCaptureJobId,
+                ),
+                message = "Deleted remote capture",
+            )
+        }
+    }
+
+    fun flushRemoteReaderQueue() = viewModelScope.launch {
+        runCatching { remotePageCache.flushReaderQueue(readerPageDelivery) }
+    }
+
+    /**
+     * Converts the current remote preview frame to a 1-bit BMP and uploads it to the
+     * connected X4 Pro's `/Pictures` directory using the existing BLE `bmp` upload kind.
+     */
+    fun sendCurrentRemoteFrameAsBmp() = viewModelScope.launch {
+        val s = _state.value
+        if (!s.canSendPreviewBmp) {
+            _state.update { it.copy(message = "Connect an authorized X4 Pro reader first") }
+            return@launch
+        }
+        _state.update { it.copy(remote = it.remote.copy(sendingPreviewBmp = true)) }
+        try {
+            val frame = _remoteFrame.value
+                ?: remoteClientOrNull()?.let { runCatching { it.fetchFrameBitmap(true) }.getOrNull() }
+            if (frame == null) {
+                _state.update { it.copy(message = "No preview frame available yet") }
+                return@launch
+            }
+            val disp = _state.value.remote.display
+            val bmpBytes = withContext(Dispatchers.Default) {
+                DeviceThumb.render(
+                    src = frame,
+                    width = disp.width.coerceIn(240, 1200),
+                    height = disp.height.coerceIn(240, 1600),
+                )
+            }
+            val label = "Sending preview BMP"
+            val rate = RateMeter()
+            val gate = ProgressGate()
+            showTransfer(TransferProgress(label, 0, bmpBytes.size.toLong(), owner = OWNER_REMOTE_BMP))
+            ble.uploadBytes(
+                data = bmpBytes,
+                kind = "bmp",
+                name = "remote_preview.bmp",
+            ) { sent, total ->
+                val kbps = rate.kbps(sent)
+                if (gate.due(sent, total)) {
+                    showTransfer(TransferProgress(label, sent, total, kbps, owner = OWNER_REMOTE_BMP))
+                }
+            }
+            endTransfer(OWNER_REMOTE_BMP) { it.copy(message = "Sent preview image to reader (/Pictures/remote_preview.bmp)") }
+        } catch (e: Exception) {
+            endTransfer(OWNER_REMOTE_BMP) { it.copy(message = "Send preview failed: ${e.message}") }
+        } finally {
+            _state.update { it.copy(remote = it.remote.copy(sendingPreviewBmp = false)) }
+        }
+    }
+
     /**
      * Only reached if BluecarrelApp's process-wide store is ever cleared: this is no
      * longer scoped to the Activity, so closing the app does not come here.
      */
     override fun onCleared() {
         super.onCleared()
+        stopRemoteStream(pausedForCapture = false)
+        remotePageCache.stopAllPulls()
         getApplication<Application>().unregisterComponentCallbacks(configWatcher)
         runCatching { getApplication<Application>().unregisterReceiver(usbAttachmentReceiver) }
         // Not launched on viewModelScope: that scope is already cancelled here.

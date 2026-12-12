@@ -1,3 +1,4 @@
 <resources>
     <string name="app_name">Bluecarrel</string>
+    <string name="cast_accessibility_description">Turns pages in your chosen local reading app (Kindle, Kobo, or Libby) and detects when the reading app needs to be reopened while casting to your Bluecarrel e-ink reader.</string>
 </resources>

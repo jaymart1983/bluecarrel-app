@@ -46,6 +46,12 @@ data class Config(
     val readerDarkMode: Boolean = false,
     /** In-app reader text size in sp (persisted, clamped 12..34). */
     val readerFontSizeSp: Int = DEFAULT_READER_FONT_SP,
+    /** Optional Unraid Remote Reader / CarrelCast bridge URL (https:// or Tailscale/LAN http://). */
+    val remoteReaderUrl: String = "",
+    /** Optional Bearer token for the Remote Reader / CarrelCast bridge. */
+    val remoteReaderToken: String = "",
+    /** Encrypt EPUB uploads into device-bound BCE1 `.bce` containers when the paired reader supports `bce_v1`. */
+    val encryptBooksForReader: Boolean = false,
 ) {
     /**
      * The update page in use: [updatesUrl] trimmed, [DEFAULT_UPDATES_URL] when
@@ -64,11 +70,26 @@ data class Config(
     /** A usable server: set and https. A saved http:// value counts as not configured. */
     val serverConfigured: Boolean get() = HttpGuard.isHttps(serverUrl)
 
-    /** [HTTPS_REQUIRED] when either URL is set to something other than https. */
+    /** A usable Remote Reader bridge: https:// or Tailscale/LAN http://. */
+    val remoteReaderConfigured: Boolean get() = HttpGuard.isRemoteReaderUrl(remoteReaderUrl)
+
+    /** Trimmed Remote Reader bridge base URL with trailing slashes removed. */
+    val remoteReaderBase: String get() = remoteReaderUrl.trim().trimEnd('/')
+
+    /** Non-null when [remoteReaderUrl] is filled in but fails Remote Reader URL validation. */
+    val remoteReaderUrlProblem: String?
+        get() = if (remoteReaderUrl.isNotBlank() && !HttpGuard.isRemoteReaderUrl(remoteReaderUrl)) {
+            REMOTE_URL_REQUIRED
+        } else null
+
+    /** [HTTPS_REQUIRED] when Calibre/update URLs are not https, or [REMOTE_URL_REQUIRED] for Remote Reader. */
     val urlProblem: String?
-        get() = if ((serverUrl.isNotBlank() && !HttpGuard.isHttps(serverUrl)) ||
-            (updatesUrl.isNotBlank() && !HttpGuard.isHttps(updatesUrl))
-        ) HTTPS_REQUIRED else null
+        get() = when {
+            (serverUrl.isNotBlank() && !HttpGuard.isHttps(serverUrl)) ||
+                (updatesUrl.isNotBlank() && !HttpGuard.isHttps(updatesUrl)) -> HTTPS_REQUIRED
+            remoteReaderUrlProblem != null -> remoteReaderUrlProblem
+            else -> null
+        }
 
     /** `<base>` with any trailing slashes removed. */
     val base: String get() = serverUrl.trim().trimEnd('/')
@@ -94,6 +115,9 @@ const val DEFAULT_UPDATES_PAGE = "https://github.com/jaymart1983/bluecarrel-firm
 
 /** The one message for a server or update page that is not https. */
 const val HTTPS_REQUIRED = "Use an https:// address"
+
+/** Validation message for Remote Reader bridge URL. */
+const val REMOTE_URL_REQUIRED = "Use https:// or a Tailscale (*.ts.net) / LAN http:// address"
 
 /** The reader keeps at most this many bytes of a host name (BleLink BLE_HOST_NAME_MAX_BYTES). */
 private const val READER_HOST_NAME_MAX = 48
@@ -137,6 +161,10 @@ class SettingsStore(private val context: Context) {
         val matchPhoneDarkMode = booleanPreferencesKey("match_phone_dark_mode")
         val readerDarkMode = booleanPreferencesKey("reader_dark_mode")
         val readerFontSizeSp = intPreferencesKey("reader_font_size_sp")
+        val remoteReaderUrl = stringPreferencesKey("remote_reader_url")
+        val remoteReaderToken = stringPreferencesKey("remote_reader_token")
+        val encryptBooksForReader = booleanPreferencesKey("encrypt_books_for_reader")
+        val pairedDevicePubKey = stringPreferencesKey("paired_device_pubkey")
 
         // Superseded by the three keys above. Read once so an existing install
         // keeps working, then dropped on the next save.
@@ -158,7 +186,28 @@ class SettingsStore(private val context: Context) {
             readerDarkMode = p[K.readerDarkMode] ?: d.readerDarkMode,
             readerFontSizeSp = (p[K.readerFontSizeSp] ?: d.readerFontSizeSp)
                 .coerceIn(Config.MIN_READER_FONT_SP, Config.MAX_READER_FONT_SP),
+            remoteReaderUrl = p[K.remoteReaderUrl] ?: d.remoteReaderUrl,
+            remoteReaderToken = p[K.remoteReaderToken] ?: d.remoteReaderToken,
+            encryptBooksForReader = p[K.encryptBooksForReader] ?: d.encryptBooksForReader,
         )
+    }
+
+    /**
+     * Last known uncompressed P-256 `device_pubkey` (130 hex chars) reported by the
+     * paired X4 Pro's `about` document. Persisted so CarrelCast and Phone Cast can
+     * encrypt `.bce` books for the reader even while it is asleep.
+     */
+    val pairedDevicePubKey: Flow<String?> = context.dataStore.data.map { p ->
+        p[K.pairedDevicePubKey]?.trim()?.lowercase()?.takeIf { BceEncryptor.isValidRecipientPubKeyHex(it) }
+    }
+
+    suspend fun loadPairedDevicePubKey(): String? = pairedDevicePubKey.first()
+
+    suspend fun setPairedDevicePubKey(pubKeyHex: String?) {
+        val cleaned = pubKeyHex?.trim()?.lowercase()?.takeIf { BceEncryptor.isValidRecipientPubKeyHex(it) }
+        context.dataStore.edit { p ->
+            if (cleaned == null) p.remove(K.pairedDevicePubKey) else p[K.pairedDevicePubKey] = cleaned
+        }
     }
 
     suspend fun save(c: Config) {
@@ -172,6 +221,9 @@ class SettingsStore(private val context: Context) {
             p[K.readerDarkMode] = c.readerDarkMode
             p[K.readerFontSizeSp] = c.readerFontSizeSp
                 .coerceIn(Config.MIN_READER_FONT_SP, Config.MAX_READER_FONT_SP)
+            p[K.remoteReaderUrl] = c.remoteReaderBase
+            p[K.remoteReaderToken] = c.remoteReaderToken.trim()
+            p[K.encryptBooksForReader] = c.encryptBooksForReader
             // The old shape can never be authoritative again; leaving it behind
             // would only invite a future reader to resurrect it.
             p.remove(K.legacyOpdsUrl); p.remove(K.legacyOpdsUser); p.remove(K.legacyOpdsPass)
