@@ -180,6 +180,11 @@ contents. The app hashes the exact file it sends to the reader, so a book sent
 through the app always matches across devices. A book sideloaded by other means
 matches too, as long as it is the byte-identical file.
 
+## Store Publishing & iOS
+
+* **Google Play (`play` flavor) & Apple App Store / TestFlight (`ios/`):** See [docs/store-publishing.md](docs/store-publishing.md) for the exact GitHub Actions secrets and one-time GCP / Play Console / App Store Connect steps.
+* **Privacy Policy:** [docs/privacy-policy.md](docs/privacy-policy.md)
+
 ## License
 
 MIT. See [LICENSE](LICENSE).

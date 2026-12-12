@@ -6012,6 +6012,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
      * A popup on launch for something that can wait is a popup you learn to dismiss.
      */
     private fun checkAppUpdateOnLaunch() = viewModelScope.launch {
+        if (!BuildConfig.ENABLE_SELF_UPDATE) return@launch
         val (at, cached) = runCatching { appUpdates.load() }.getOrDefault(0L to null)
         lastAppCheckAt = at
         if (cached != null) {
@@ -6031,6 +6032,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
      * Updates page, pull to refresh) says what went wrong.
      */
     fun checkAppUpdate(quiet: Boolean = false): Job {
+        if (!BuildConfig.ENABLE_SELF_UPDATE) return viewModelScope.launch {}
         appUpdateJob?.let { if (it.isActive) return it }
         val job = viewModelScope.launch {
             _state.value = _state.value.copy(appChecking = true)
@@ -6117,6 +6119,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
      * installs from this app".
      */
     fun installLatestApp() {
+        if (!BuildConfig.ENABLE_SELF_UPDATE) return
         appUpdateJob?.let { if (it.isActive) return }
         appUpdateJob = viewModelScope.launch { runAppUpdate() }
     }

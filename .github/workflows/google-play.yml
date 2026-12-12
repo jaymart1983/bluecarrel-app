@@ -1,0 +1,183 @@
+name: Publish to Google Play
+
+# Builds the signed Google Play flavor (.aab, targetSdk 36, no REQUEST_INSTALL_PACKAGES)
+# and uploads it to Google Play Console via the Google Play Android Developer API.
+#
+# Required repository secrets (Settings -> Secrets and variables -> Actions):
+#   ANDROID_KEYSTORE_BASE64           upload keystore (.jks/.p12), base64 encoded
+#   ANDROID_KEYSTORE_PASSWORD         keystore password
+#   ANDROID_KEY_ALIAS                 key alias
+#   ANDROID_KEY_PASSWORD              key password
+#   GOOGLE_PLAY_SERVICE_ACCOUNT_JSON  GCP service account JSON with Play Release Manager role
+#
+# See docs/store-publishing.md for one-time Play Console setup instructions.
+
+on:
+  workflow_dispatch:
+    inputs:
+      track:
+        description: 'Google Play release track'
+        type: choice
+        required: true
+        default: 'internal'
+        options:
+          - internal
+          - alpha
+          - beta
+          - production
+      status:
+        description: 'Play release status (use draft before your app is published the first time)'
+        type: choice
+        required: true
+        default: 'completed'
+        options:
+          - completed
+          - draft
+      release_notes:
+        description: 'Optional en-US release notes (max 500 chars; defaults to recent commits)'
+        type: string
+        required: false
+        default: ''
+  push:
+    tags:
+      - 'v[0-9]*.[0-9]*.[0-9]*'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: google-play-publish
+  cancel-in-progress: false
+
+jobs:
+  publish-play:
+    # Skip -test tags on automatic tag pushes; publish stable vX.Y.Z tags to internal track.
+    if: github.event_name == 'workflow_dispatch' || !endsWith(github.ref_name, '-test')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Validate Google Play & signing secrets
+        env:
+          GOOGLE_PLAY_SERVICE_ACCOUNT_JSON: ${{ secrets.GOOGLE_PLAY_SERVICE_ACCOUNT_JSON }}
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          missing=()
+          [ -z "$GOOGLE_PLAY_SERVICE_ACCOUNT_JSON" ] && missing+=(GOOGLE_PLAY_SERVICE_ACCOUNT_JSON)
+          [ -z "$ANDROID_KEYSTORE_BASE64" ] && missing+=(ANDROID_KEYSTORE_BASE64)
+          [ -z "$ANDROID_KEYSTORE_PASSWORD" ] && missing+=(ANDROID_KEYSTORE_PASSWORD)
+          [ -z "$ANDROID_KEY_ALIAS" ] && missing+=(ANDROID_KEY_ALIAS)
+          [ -z "$ANDROID_KEY_PASSWORD" ] && missing+=(ANDROID_KEY_PASSWORD)
+          if [ "${#missing[@]}" -gt 0 ]; then
+            echo "::error::Missing secret(s): ${missing[*]}. Follow docs/store-publishing.md to configure Google Play publishing."
+            exit 1
+          fi
+
+      - name: Parse app version
+        run: |
+          python3 - <<'EOF'
+          import os, re, sys
+          text = open("app/build.gradle.kts", encoding="utf-8").read()
+          vname = re.search(r'\bversionName\s*=\s*"([^"]+)"', text)
+          vcode = re.search(r'\bversionCode\s*=\s*(\d+)', text)
+          if not vname or not vcode:
+              sys.exit("::error::Could not parse versionName / versionCode")
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as out:
+              out.write(f"VERSION_NAME={vname.group(1)}\n")
+              out.write(f"VERSION_CODE={vcode.group(1)}\n")
+          print(f"Building Google Play bundle for {vname.group(1)} (code {vcode.group(1)})")
+          EOF
+
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: gradle/actions/setup-gradle@v4
+
+      - name: Run Play unit tests
+        run: ./gradlew testPlayDebugUnitTest --stacktrace
+
+      - name: Write upload keystore
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          umask 077
+          keystore_path="$RUNNER_TEMP/upload.jks"
+          printf '%s' "$ANDROID_KEYSTORE_BASE64" | tr -d '[:space:]' | base64 -d > "$keystore_path"
+          chmod 600 "$keystore_path"
+          test -s "$keystore_path"
+
+          python3 - "$keystore_path" <<'EOF'
+          import os, sys
+          kp = sys.argv[1]
+          def esc(val: str) -> str:
+              val = val.replace("\\", "\\\\").replace("\n", "\\n").replace("\r", "\\r")
+              return ("\\" + val) if val.startswith((" ", "\t")) else val
+          with open("keystore.properties", "w", encoding="utf-8") as f:
+              f.write(f"storeFile={esc(kp)}\n")
+              f.write(f"storePassword={esc(os.environ['ANDROID_KEYSTORE_PASSWORD'])}\n")
+              f.write(f"keyAlias={esc(os.environ['ANDROID_KEY_ALIAS'])}\n")
+              f.write(f"keyPassword={esc(os.environ['ANDROID_KEY_PASSWORD'])}\n")
+          os.chmod("keystore.properties", 0o600)
+          EOF
+
+      - name: Build signed Google Play AAB
+        run: ./gradlew bundlePlayRelease --stacktrace
+
+      - name: Remove upload keystore
+        if: always()
+        run: rm -f "$RUNNER_TEMP/upload.jks" keystore.properties
+
+      - name: Verify AAB signature and Play manifest compliance
+        run: |
+          aab="app/build/outputs/bundle/playRelease/app-play-release.aab"
+          test -s "$aab"
+          jarsigner -verify -verbose -certs "$aab" | head -n 40
+          if jarsigner -verify -verbose -certs "$aab" | grep -q "CN=Android Debug"; then
+            echo "::error::AAB is signed with Android Debug key; refusing to upload"
+            exit 1
+          fi
+          manifest="app/build/intermediates/merged_manifests/playRelease/processPlayReleaseManifest/AndroidManifest.xml"
+          if [ -f "$manifest" ] && grep -q "android.permission.REQUEST_INSTALL_PACKAGES" "$manifest"; then
+            echo "::error::Play manifest unexpectedly contains REQUEST_INSTALL_PACKAGES"
+            exit 1
+          fi
+
+      - name: Prepare Play Store release notes
+        env:
+          INPUT_NOTES: ${{ inputs.release_notes }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/whatsnew"
+          if [ -n "$(printf '%s' "$INPUT_NOTES" | tr -d '[:space:]')" ]; then
+            printf '%s\n' "$INPUT_NOTES" | head -c 490 > "$RUNNER_TEMP/whatsnew/whatsnew-en-US"
+          else
+            git log -n 8 --no-merges --pretty='- %s' | head -c 490 > "$RUNNER_TEMP/whatsnew/whatsnew-en-US"
+          fi
+          cat "$RUNNER_TEMP/whatsnew/whatsnew-en-US"
+
+      - name: Upload AAB as build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: bluecarrel-play-${{ env.VERSION_NAME }}
+          path: app/build/outputs/bundle/playRelease/app-play-release.aab
+          retention-days: 30
+
+      - name: Upload to Google Play Console
+        uses: r0adkll/upload-google-play@v1
+        with:
+          serviceAccountJsonPlainText: ${{ secrets.GOOGLE_PLAY_SERVICE_ACCOUNT_JSON }}
+          packageName: dev.bluecarrel.app
+          releaseFiles: app/build/outputs/bundle/playRelease/app-play-release.aab
+          track: ${{ inputs.track || 'internal' }}
+          status: ${{ inputs.status || 'completed' }}
+          whatsNewDirectory: ${{ runner.temp }}/whatsnew
+          releaseName: Bluecarrel ${{ env.VERSION_NAME }}

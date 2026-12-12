@@ -18,3 +18,14 @@ keystore/
 keystore.properties
 *.jks
 *.keystore
+*.p8
+*.p12
+*.mobileprovision
+*.ipa
+*.xcarchive
+*service-account*.json
+
+# iOS generated Xcode project & build output (generated from ios/project.yml)
+ios/*.xcodeproj/
+ios/build/
+ios/DerivedData/

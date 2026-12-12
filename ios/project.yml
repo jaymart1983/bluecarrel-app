@@ -1,0 +1,61 @@
+name: Bluecarrel
+options:
+  bundleIdPrefix: dev.bluecarrel
+  deploymentTarget:
+    iOS: "17.0"
+  xcodeVersion: "16.0"
+
+settings:
+  base:
+    MARKETING_VERSION: "1.0.32"
+    CURRENT_PROJECT_VERSION: "33"
+    SWIFT_VERSION: "5.9"
+    PRODUCT_BUNDLE_IDENTIFIER: dev.bluecarrel.app
+    TARGETED_DEVICE_FAMILY: "1,2"
+    ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+
+targets:
+  Bluecarrel:
+    type: application
+    platform: iOS
+    sources:
+      - path: Bluecarrel
+    info:
+      path: Bluecarrel/Info.plist
+      properties:
+        CFBundleDisplayName: Bluecarrel
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        ITSAppUsesNonExemptEncryption: false
+        UILaunchScreen: {}
+        NSBluetoothAlwaysUsageDescription: "Bluecarrel uses Bluetooth Low Energy to pair with and sync books, reading progress, and firmware updates with your Xteink X4 Pro e-reader."
+        UIBackgroundModes:
+          - bluetooth-central
+        CFBundleURLTypes:
+          - CFBundleURLName: dev.bluecarrel.oauth
+            CFBundleURLSchemes:
+              - bluecarrel
+          - CFBundleURLName: org.opds.auth
+            CFBundleURLSchemes:
+              - opds
+        CFBundleDocumentTypes:
+          - CFBundleTypeName: EPUB Publication
+            LSHandlerRank: Alternate
+            LSItemContentTypes:
+              - org.idpf.epub-container
+          - CFBundleTypeName: Readium LCP License
+            LSHandlerRank: Alternate
+            LSItemContentTypes:
+              - org.readium.lcp.license
+        UTImportedTypeDeclarations:
+          - UTTypeIdentifier: org.readium.lcp.license
+            UTTypeDescription: Readium LCP License
+            UTTypeConformsTo:
+              - public.json
+            UTTypeTagSpecification:
+              public.filename-extension:
+                - lcpl
+              public.mime-type:
+                - application/vnd.readium.lcp.license.v1.0+json
+    scheme:
+      testTargets: []

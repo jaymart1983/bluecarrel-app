@@ -20,17 +20,31 @@ plugins {
 
 android {
     namespace = "dev.bluecarrel.app"
-    compileSdk = 34
+    compileSdk = 36
 
     defaultConfig {
         applicationId = "dev.bluecarrel.app"
         minSdk = 29
-        targetSdk = 34
+        targetSdk = 36
         // Bump BOTH on every published build. Android only offers an APK as an
         // update when versionCode increases, and Diagnostics shows versionName so
-        // the running build can be identified from the phone.
+        // the running build can be identified from the phone itself.
         versionCode = 33
         versionName = "1.0.32"
+    }
+
+    flavorDimensions += "distribution"
+    productFlavors {
+        create("direct") {
+            dimension = "distribution"
+            buildConfigField("boolean", "ENABLE_SELF_UPDATE", "true")
+            buildConfigField("String", "DISTRIBUTION_CHANNEL", "\"direct\"")
+        }
+        create("play") {
+            dimension = "distribution"
+            buildConfigField("boolean", "ENABLE_SELF_UPDATE", "false")
+            buildConfigField("String", "DISTRIBUTION_CHANNEL", "\"play\"")
+        }
     }
 
     signingConfigs {

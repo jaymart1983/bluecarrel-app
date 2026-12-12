@@ -129,15 +129,15 @@ jobs:
           print(f"version={version_name} (code {version_code}), tag={tag}, prerelease={prerelease}, publish={should_publish}")
           EOF
 
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: '17'
 
       - uses: gradle/actions/setup-gradle@v4
 
-      - name: Run unit tests
-        run: ./gradlew testDebugUnitTest --stacktrace
+      - name: Run unit tests (direct + play flavors)
+        run: ./gradlew testDirectDebugUnitTest testPlayDebugUnitTest --stacktrace
 
       - name: Write signing keystore
         if: env.SHOULD_PUBLISH == 'true'
@@ -182,21 +182,33 @@ jobs:
           os.chmod("keystore.properties", 0o600)
           EOF
 
-      - name: Build signed release APK
+      - name: Build signed direct APK and Play AAB
         if: env.SHOULD_PUBLISH == 'true'
-        run: ./gradlew assembleRelease --stacktrace
+        run: ./gradlew assembleDirectRelease bundlePlayRelease --stacktrace
 
       - name: Remove signing keystore
         if: always()
         run: rm -f "$RUNNER_TEMP/release.jks" keystore.properties
 
-      - name: Verify APK signature and package
+      - name: Verify APK signature and Play manifest compliance
         if: env.SHOULD_PUBLISH == 'true'
         run: |
-          apk="app/build/outputs/apk/release/app-release.apk"
+          apk="app/build/outputs/apk/direct/release/app-direct-release.apk"
+          aab="app/build/outputs/bundle/playRelease/app-play-release.aab"
           if [ ! -f "$apk" ]; then
             echo "::error::Expected signed APK at $apk but it was not produced"
-            ls -la app/build/outputs/apk/release/ || true
+            ls -la app/build/outputs/apk/direct/release/ || true
+            exit 1
+          fi
+          if [ ! -f "$aab" ]; then
+            echo "::error::Expected signed Play AAB at $aab but it was not produced"
+            exit 1
+          fi
+
+          # Ensure Play flavor never requests REQUEST_INSTALL_PACKAGES.
+          play_manifest="app/build/intermediates/merged_manifests/playRelease/processPlayReleaseManifest/AndroidManifest.xml"
+          if [ -f "$play_manifest" ] && grep -q "android.permission.REQUEST_INSTALL_PACKAGES" "$play_manifest"; then
+            echo "::error::Google Play merged manifest unexpectedly contains REQUEST_INSTALL_PACKAGES"
             exit 1
           fi
 
@@ -218,17 +230,29 @@ jobs:
           mkdir -p dist
           if [ "$IS_PRERELEASE" = "true" ]; then
             apk_name="bluecarrel-${VERSION_NAME}-test.apk"
+            aab_name="bluecarrel-${VERSION_NAME}-play-test.aab"
           else
             apk_name="bluecarrel-${VERSION_NAME}.apk"
+            aab_name="bluecarrel-${VERSION_NAME}-play.aab"
           fi
           cp "$apk" "dist/$apk_name"
+          cp "$aab" "dist/$aab_name"
           (cd dist && sha256sum "$apk_name" > SHA256SUMS)
           apk_sha256="$(awk '{print $1}' dist/SHA256SUMS)"
 
           echo "APK_NAME=$apk_name" >> "$GITHUB_ENV"
+          echo "AAB_NAME=$aab_name" >> "$GITHUB_ENV"
           echo "APK_SHA256=$apk_sha256" >> "$GITHUB_ENV"
           ls -lh dist
           cat dist/SHA256SUMS
+
+      - name: Upload Play Store AAB workflow artifact
+        if: env.SHOULD_PUBLISH == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: bluecarrel-play-aab-${{ env.VERSION_NAME }}
+          path: dist/${{ env.AAB_NAME }}
+          retention-days: 30
 
       - name: Publish GitHub Release
         if: env.SHOULD_PUBLISH == 'true'
