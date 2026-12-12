@@ -8,23 +8,27 @@ Simple (phone-only):  Kindle / Kobo / Libby / OPDS / Local EPUBs ──▶ Bluec
 Advanced (self-host): CWA / Shelfback / CarrelCast (HTTPS)       ──▶ Bluecarrel app ──▶ Xteink X4 Pro (BLE)
 ```
 
-Currently targets the **Xteink X4 Pro** running
-[Bluecarrel firmware](https://github.com/jaymart1983/bluecarrel-firmware). With
-built-in **USB-C flashing directly from your Android phone**, you can take a
-stock X4 Pro, flash Bluecarrel without a computer, and start reading right away
-— no cloud account and no self-hosted server required.
+Supports **multi-board e-ink readers** (ESP32-S3 and ESP32-C3 — including
+**Xteink X4 Pro**, **Xteink X4 Classic**, **Xteink X4 / X3**, **Paper Mono**,
+**Seeed Sticky**, **M5Stack PaperS3**, and **LilyGO T5 S3 Pro**) running
+[Bluecarrel firmware](https://github.com/jaymart1983/bluecarrel-firmware),
+automatically adapting Phone Cast, CarrelCast, and BLE updates to the paired
+reader's board and screen dimensions. With built-in **multi-board USB-C flashing
+directly from your Android phone**, you can flash a stock reader without a
+computer and start reading right away — no cloud account and no self-hosted
+server required.
 
 ## Test builds
 
-- **[Latest app test release (`v1.0.33-test`)](https://github.com/jaymart1983/bluecarrel-app/releases/tag/v1.0.33-test)** (download the APK on your phone)
+- **[Latest app test release (`v1.0.34-test`)](https://github.com/jaymart1983/bluecarrel-app/releases/tag/v1.0.34-test)** (download the APK on your phone)
 - **[Latest firmware test release (`x4pro-20261212.2134-test`)](https://github.com/jaymart1983/bluecarrel-firmware/releases/tag/x4pro-20261212.2134-test)** (adds `.bce` encrypted Page-Books & EPUBs)
 - **[Latest stable firmware release](https://github.com/jaymart1983/bluecarrel-firmware/releases/latest)**
 - [All app releases](https://github.com/jaymart1983/bluecarrel-app/releases)
 
-Leave the update page blank in the app's settings to track stable firmware
-releases, or point it at a specific release download folder (for example
-`https://github.com/jaymart1983/bluecarrel-firmware/releases/download/x4pro-20261212.2134-test/`)
-to test pre-releases.
+Leave the update page blank in **More → Updates** to track stable GitHub
+firmware releases, or enable **Include test firmware releases** under **More →
+Updates** to automatically check GitHub pre-releases (`-test` builds) without
+manually pasting a release URL.
 
 The builds use encrypted BLE pairing and signed firmware, so flash the firmware
 first, install the app, then pair from the reader's Settings page.
@@ -34,11 +38,12 @@ first, install the app, then pair from the reader's Settings page.
 ### Everyday & Phone-Only Features (no server required)
 - **Phone Cast for Kindle, Kobo & Libby.** Cast pages directly from the
   **Kindle**, **Kobo**, or **Libby** apps already installed on your Android
-  phone to the X4 Pro. Includes status/nav-bar cropping, aspect-fit sharp 1-bit
-  e-ink rendering, optional Accessibility page-turns & auto-reopen when you
-  switch back from other phone apps, a `#000000` **OLED Black Curtain** overlay
-  to save phone battery (tapping wakes the screen immediately), and offline
-  capture into device-encrypted `.bce` page-books for off-grid reading.
+  phone to your paired reader at its exact screen resolution (e.g. `480×800` or
+  `540×960`). Includes status/nav-bar cropping, aspect-fit sharp 1-bit e-ink
+  rendering, optional Accessibility page-turns & auto-reopen when you switch
+  back from other phone apps, a `#000000` **OLED Black Curtain** overlay to save
+  phone battery (tapping wakes the screen immediately), and offline capture into
+  device-encrypted `.bce` page-books for off-grid reading.
 - **Readium LCP *(Coming Soon — Certification In Progress)*.** Built-in support
   for **Readium LCP**-protected bookstore and library EPUBs (including automatic
   key retrieval from OPDS catalogs) is under active development and awaiting
@@ -49,16 +54,17 @@ first, install the app, then pair from the reader's Settings page.
   Drive), local device folders (SAF), or share/import local EPUBs directly.
 - **In-App EPUB Reader & Standalone Progress.** Read on your phone with
   customizable text size and dark mode, with reading positions synced
-  automatically between your phone and X4 Pro.
+  automatically between your phone and reader.
 - **Universal Device-Bound Encryption (`.bce`).** Both Page-Books and (optionally)
-  standard EPUBs can be encrypted end-to-end to your paired X4 Pro's hardware
+  standard EPUBs can be encrypted end-to-end to your paired reader's hardware
   NVS public key (ECDH P-256 + AES-256-GCM) so neither the phone cache nor a
   removed microSD card holds readable book files.
-- **One-Cable USB-C Flashing & Signed BLE Updates.** Flash a stock X4 Pro
-  directly from your Android phone over a USB-C data cable (verified with MD5)
-  with no computer required. After initial setup, signed firmware updates arrive
-  automatically over Bluetooth LE (with fast L2CAP CoC transfers) and the reader
-  offers **Update now / Later / Cancel**.
+- **Multi-Board USB-C Flashing & Signed BLE Updates.** Pick your reader model
+  (ESP32-S3 or ESP32-C3) and flash directly from your Android phone over a USB-C
+  data cable (auto-detecting the attached chip, warning on MCU mismatch, and
+  verifying with MD5) with no computer required. After initial setup, signed
+  per-board firmware updates arrive automatically over Bluetooth LE (with fast
+  L2CAP CoC transfers) and the reader offers **Update now / Later / Cancel**.
 - **Secure Bluetooth LE Link & Background Sync.** Pair once with the 6-digit
   passkey shown on the reader (LE Secure Connections + MITM + mutual HMAC auth).
   A background foreground service syncs books, positions, and firmware whenever

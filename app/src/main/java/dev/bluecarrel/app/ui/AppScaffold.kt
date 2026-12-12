@@ -473,7 +473,8 @@ fun AppScaffold(vm: MainViewModel) {
             onRefreshUsbReaders = { vm.refreshUsbReaders() },
             onOpenUsbPicker = { showUsbPicker = true },
             onPairOverUsb = { vm.pairOverUsb() },
-            onFlashLatestUsb = { vm.flashLatestFirmwareOverUsb() },
+            onSelectUsbBoard = { vm.selectUsbBoard(it) },
+            onFlashLatestUsb = { boardId -> vm.flashLatestFirmwareOverUsb(boardId) },
             onFlashLocalUsb = { uri, name -> vm.flashLocalFirmwareOverUsb(uri, name) },
             // The sheet stays open: the download's progress, the version and the
             // Install button are all in this panel, and the installer Android
@@ -501,6 +502,7 @@ fun AppScaffold(vm: MainViewModel) {
             onTestRemoteReader = { url, token -> vm.testRemoteReaderConnection(url, token) },
             onClearRemoteTest = { vm.clearRemoteConnectionTest() },
             onToggleEncryptBooks = { vm.setEncryptBooksForReader(it) },
+            onToggleIncludeTestFirmware = { vm.setIncludeTestFirmware(it) },
         )
     }
 
@@ -1492,7 +1494,7 @@ private fun UsbReaderPickerDialog(
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 when {
                     devices.isEmpty() -> Text(
-                        "No supported reader detected on USB-C. Wake your Xteink X4 Pro and " +
+                        "No supported reader detected on USB-C. Wake your reader (ESP32-S3 or ESP32-C3) and " +
                             "plug it into your phone with a USB-C data cable, then tap Refresh.",
                         style = MaterialTheme.typography.bodySmall,
                     )
@@ -1513,8 +1515,8 @@ private fun UsbReaderPickerDialog(
                                 "Tap a supported reader to grant USB access and open Firmware " +
                                     "(flash or pair Bluetooth over USB-C)."
                             } else {
-                                "No supported reader detected. Only the Xteink X4 Pro (ESP32-S3) " +
-                                    "can be connected over USB-C."
+                                "No supported reader detected. Supported models use Espressif " +
+                                    "ESP32-S3 or ESP32-C3 USB-C."
                             },
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -2290,7 +2292,8 @@ private fun SettingsSheet(
     onRefreshUsbReaders: () -> Unit,
     onOpenUsbPicker: () -> Unit,
     onPairOverUsb: () -> Unit,
-    onFlashLatestUsb: () -> Unit,
+    onSelectUsbBoard: (String) -> Unit,
+    onFlashLatestUsb: (String) -> Unit,
     onFlashLocalUsb: (Uri, String) -> Unit,
     onCheckAppUpdate: () -> Unit,
     onInstallApp: () -> Unit,
@@ -2306,6 +2309,7 @@ private fun SettingsSheet(
     onTestRemoteReader: (String, String) -> Unit,
     onClearRemoteTest: () -> Unit,
     onToggleEncryptBooks: (Boolean) -> Unit,
+    onToggleIncludeTestFirmware: (Boolean) -> Unit,
 ) {
     var c by remember(section, config) { mutableStateOf(config) }
 
@@ -2521,6 +2525,24 @@ private fun SettingsSheet(
                         )
                     }
                     HorizontalDivider()
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Column(Modifier.weight(1f).padding(end = 12.dp)) {
+                            Text("Include test firmware releases", style = MaterialTheme.typography.bodyLarge)
+                            Text(
+                                "Also check GitHub pre-releases (e.g. -test builds) when Update page is blank.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        Switch(
+                            checked = state.config.includeTestFirmware,
+                            onCheckedChange = onToggleIncludeTestFirmware,
+                        )
+                    }
                     Field("Update page", c.updatesUrl, error = httpsError(c.updatesUrl)) { c = c.copy(updatesUrl = it) }
                     Text(
                         "Firmware update page (firmware.json). Blank uses GitHub releases.",
@@ -2566,6 +2588,7 @@ private fun SettingsSheet(
 
                     var confirmUsbLatest by remember { mutableStateOf(false) }
                     var confirmUsbLocal by remember { mutableStateOf<Pair<Uri, String>?>(null) }
+                    var boardMenuExpanded by remember { mutableStateOf(false) }
                     val usbBinPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
                         if (uri != null) {
                             confirmUsbLocal = uri to usbDisplayNameOf(context, uri)
@@ -2575,6 +2598,8 @@ private fun SettingsSheet(
                     val linked = state.connected && state.authorized
                     val latest = state.latestFirmware
                     val running = state.readerFirmware
+                    val boardOptions = state.readerBoardOptions
+                    val selectedBoard = state.selectedUsbBoard
                     // Stamps are yyyyMMdd.HHmm, so string order is build order. A reader
                     // flashed over USB with a newer build than the page is not offered a
                     // downgrade.
@@ -2585,6 +2610,14 @@ private fun SettingsSheet(
                         latest != null && running != null && running >= latest.version
                     Text(
                         buildString {
+                            val hw = state.readerHardware
+                            if (hw.isPopulated) {
+                                append("Reader: ")
+                                append(hw.boardDisplayName ?: "Paired reader")
+                                if (hw.hasGeometry) append(" · ${hw.effectiveWidth}×${hw.effectiveHeight}")
+                                hw.mcu?.let { append(" · ${it.uppercase()}") }
+                                append('\n')
+                            }
                             append("On the reader: ")
                             append(
                                 running ?: when {
@@ -2596,7 +2629,13 @@ private fun SettingsSheet(
                             append("\nOn the update page: ")
                             append(
                                 latest?.let {
-                                    it.version + " (" + String.format(java.util.Locale.US, "%.1f", it.size / 1048576.0) + " MB)"
+                                    buildString {
+                                        append(it.version)
+                                        if (state.latestFirmwareIsPrerelease) append(" (test)")
+                                        append(" (")
+                                        append(String.format(java.util.Locale.US, "%.1f", it.size / 1048576.0))
+                                        append(" MB)")
+                                    }
                                 } ?: (state.firmwareCheckNote ?: "checking\u2026")
                             )
                             progress?.let { append("\n").append(firmwareProgressLabel(it)) }
@@ -2638,6 +2677,85 @@ private fun SettingsSheet(
                         if (pairedUpToDate) "USB-C recovery & reflashing" else "Install over USB-C",
                         style = MaterialTheme.typography.titleMedium,
                     )
+
+                    // Reader Model Selector (populated dynamically from firmware.json boards + built-in defaults)
+                    ExposedDropdownMenuBox(
+                        expanded = boardMenuExpanded,
+                        onExpandedChange = { if (!usbBusy) boardMenuExpanded = it },
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        OutlinedTextField(
+                            value = "${selectedBoard.displayName} (${selectedBoard.mcuLabel})",
+                            onValueChange = {},
+                            readOnly = true,
+                            enabled = !usbBusy,
+                            label = { Text("Reader model") },
+                            trailingIcon = { ExposedDropdownMenuDefaults.TrailingIcon(expanded = boardMenuExpanded) },
+                            modifier = Modifier
+                                .menuAnchor(MenuAnchorType.PrimaryNotEditable)
+                                .fillMaxWidth(),
+                        )
+                        ExposedDropdownMenu(
+                            expanded = boardMenuExpanded,
+                            onDismissRequest = { boardMenuExpanded = false },
+                        ) {
+                            boardOptions.forEach { opt ->
+                                DropdownMenuItem(
+                                    text = {
+                                        Column {
+                                            Text(opt.displayName, style = MaterialTheme.typography.bodyMedium)
+                                            Text(
+                                                buildString {
+                                                    append("${opt.mcuLabel} · ${opt.defaultWidth}×${opt.defaultHeight}")
+                                                    opt.version?.let { append(" · $it") }
+                                                },
+                                                style = MaterialTheme.typography.bodySmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            )
+                                        }
+                                    },
+                                    onClick = {
+                                        boardMenuExpanded = false
+                                        onSelectUsbBoard(opt.id)
+                                    },
+                                )
+                            }
+                        }
+                    }
+
+                    // Warn clearly if the selected board's MCU does not match the attached USB chip (or paired reader MCU).
+                    val detectedChip = state.effectiveUsbChip
+                    val pairedMcu = state.readerHardware.mcu
+                    val usbMcuMismatch = detectedChip != null &&
+                        !detectedChip.mcuId.equals(selectedBoard.mcu, ignoreCase = true)
+                    val pairedMcuMismatch = !usbMcuMismatch &&
+                        pairedMcu != null &&
+                        !pairedMcu.equals(selectedBoard.mcu, ignoreCase = true)
+                    if (usbMcuMismatch && detectedChip != null) {
+                        Surface(
+                            color = MaterialTheme.colorScheme.errorContainer,
+                            shape = RoundedCornerShape(8.dp),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Text(
+                                "MCU mismatch: attached USB chip is ${detectedChip.displayName}, " +
+                                    "but ${selectedBoard.displayName} uses ${selectedBoard.mcuLabel}. " +
+                                    "Choose a matching reader model before flashing.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onErrorContainer,
+                                modifier = Modifier.padding(10.dp),
+                            )
+                        }
+                    } else if (pairedMcuMismatch && pairedMcu != null) {
+                        Text(
+                            "Note: your paired reader uses ${pairedMcu.uppercase()}, while " +
+                                "${selectedBoard.displayName} uses ${selectedBoard.mcuLabel}. " +
+                                "Flashing verifies the attached USB chip before erasing.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.error,
+                        )
+                    }
+
                     val usbDevice = state.activeUsbReader
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
@@ -2653,16 +2771,19 @@ private fun SettingsSheet(
                         }
                         Text(
                             if (usbDevice != null) {
-                                "USB-C connected: ${usbDevice.label}"
+                                buildString {
+                                    append("USB-C connected: ${usbDevice.label}")
+                                    state.usbDetectedChip?.let { append(" · ${it.displayName}") }
+                                }
                             } else if (state.usbReaders.isNotEmpty()) {
-                                "Attached USB device is not a supported Xteink X4 Pro (ESP32-S3)."
+                                "Attached USB device is not a supported Espressif reader (ESP32-S3 or ESP32-C3)."
                             } else if (pairedUpToDate) {
                                 "Your reader is already up to date ($running). Plug it in over USB-C " +
                                     "if you need to reflash to fix a bug, recover a stuck reader, or " +
-                                    "flash another ESP32-S3 .bin (such as CrossPoint or a stock backup)."
+                                    "flash another ESP32-S3 / ESP32-C3 .bin (such as CrossPoint or a stock backup)."
                             } else {
-                                "First-time install or recovery from this phone. Wake the X4 Pro and " +
-                                    "connect it with a USB-C data cable."
+                                "First-time install or recovery from this phone. Wake your reader " +
+                                    "and connect it with a USB-C data cable."
                             },
                             style = MaterialTheme.typography.bodySmall,
                             color = if (usbDevice != null) READER_CONNECTED
@@ -2739,13 +2860,15 @@ private fun SettingsSheet(
                         }
                     }
 
+                    val selectedBoardVersion = selectedBoard.version ?: latest?.version
                     val usbFlashButtonLabel = when {
                         usbFlashing -> "Flashing over USB-C\u2026"
-                        pairedUpToDate -> "Reflash ${latest?.version ?: "current build"} over USB-C (recovery)"
-                        latest != null -> "Flash ${latest.version} over USB-C"
-                        else -> "Flash latest over USB-C"
+                        pairedUpToDate -> "Reflash ${selectedBoard.displayName} (${selectedBoardVersion ?: "current"})"
+                        selectedBoardVersion != null -> "Flash ${selectedBoard.displayName} ($selectedBoardVersion)"
+                        else -> "Flash ${selectedBoard.displayName} over USB-C"
                     }
-                    val usbFlashEnabled = !usbBusy && usbDevice != null && config.effectiveUpdatesUrl.isNotBlank()
+                    val usbFlashEnabled = !usbBusy && usbDevice != null &&
+                        config.effectiveUpdatesUrl.isNotBlank() && !usbMcuMismatch
                     if (pairedUpToDate) {
                         OutlinedButton(
                             onClick = { confirmUsbLatest = true },
@@ -2785,8 +2908,8 @@ private fun SettingsSheet(
                             onDismissRequest = { confirmUsbLatest = false },
                             title = {
                                 Text(
-                                    if (pairedUpToDate) "Reflash ${latest?.version ?: "current firmware"} over USB-C?"
-                                    else "Flash X4 Pro over USB-C?"
+                                    if (pairedUpToDate) "Reflash ${selectedBoard.displayName} over USB-C?"
+                                    else "Flash ${selectedBoard.displayName} over USB-C?"
                                 )
                             },
                             text = {
@@ -2794,22 +2917,22 @@ private fun SettingsSheet(
                                     when {
                                         pairedUpToDate ->
                                             "Your reader is already up to date ($running). Reflashing writes a " +
-                                                "clean full copy of ${latest?.version ?: "this build"} over USB-C — " +
-                                                "useful for fixing a bug or recovering a stuck reader.\n\n" +
+                                                "clean full ${selectedBoard.mcuLabel} copy of ${selectedBoardVersion ?: "this build"} " +
+                                                "for ${selectedBoard.displayName} over USB-C.\n\n" +
                                                 "Books and settings on your SD card stay intact, and keeping the " +
                                                 "USB-C cable plugged in after reboot automatically opens Bluetooth " +
                                                 "pairing so you only enter the 6-digit passkey."
                                         state.hasStoredPairing ->
-                                            "This downloads the full ESP32-S3 image" +
-                                                (latest?.let { " (${it.version})" } ?: "") +
-                                                " and writes it directly to the connected X4 Pro over USB-C.\n\n" +
+                                            "This downloads the full ${selectedBoard.mcuLabel} image for ${selectedBoard.displayName}" +
+                                                (selectedBoardVersion?.let { " ($it)" } ?: "") +
+                                                " and writes it directly over USB-C (verified with MD5).\n\n" +
                                                 "Books and settings on your SD card stay intact. Keep the USB-C " +
                                                 "cable plugged in after reboot to automatically start Bluetooth " +
                                                 "pairing — you will only enter the 6-digit passkey."
                                         else ->
-                                            "This downloads the full ESP32-S3 image" +
-                                                (latest?.let { " (${it.version})" } ?: "") +
-                                                " and writes it directly to the connected X4 Pro over USB-C.\n\n" +
+                                            "This downloads the full ${selectedBoard.mcuLabel} image for ${selectedBoard.displayName}" +
+                                                (selectedBoardVersion?.let { " ($it)" } ?: "") +
+                                                " and writes it directly over USB-C (verified with MD5).\n\n" +
                                                 "First-time install replaces the stock firmware. If you want a " +
                                                 "16 MB stock backup first, run esptool.py read_flash on a computer.\n\n" +
                                                 "Keep the USB-C cable plugged in after reboot to automatically " +
@@ -2820,7 +2943,7 @@ private fun SettingsSheet(
                             confirmButton = {
                                 TextButton(onClick = {
                                     confirmUsbLatest = false
-                                    onFlashLatestUsb()
+                                    onFlashLatestUsb(selectedBoard.id)
                                 }) { Text(if (pairedUpToDate) "Reflash now" else "Flash now") }
                             },
                             dismissButton = {
@@ -2835,9 +2958,9 @@ private fun SettingsSheet(
                             title = { Text("Flash $name over USB-C?") },
                             text = {
                                 Text(
-                                    "Bluecarrel checks that this is a valid ESP32-S3 full image " +
-                                        "(Bluecarrel, CrossPoint X4 Pro, or a 16 MB stock backup) or " +
-                                        "app image before erasing flash, then verifies the write with MD5.\n\n" +
+                                    "Bluecarrel checks that this is a valid ESP32-S3 or ESP32-C3 full image " +
+                                        "(Bluecarrel, CrossPoint, or a 16 MB stock backup) or " +
+                                        "app image matching the attached chip before erasing flash, then verifies the write with MD5.\n\n" +
                                         "Use a full image when switching between stock and custom firmware.\n\n" +
                                         "Keep the USB-C cable plugged in until the reader reboots."
                                 )

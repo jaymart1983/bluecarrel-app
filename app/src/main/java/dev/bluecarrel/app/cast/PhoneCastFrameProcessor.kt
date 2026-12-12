@@ -40,6 +40,10 @@ object PhoneCastFrameProcessor {
     const val PACKED_BYTES_480X800 = (TARGET_WIDTH / 8) * TARGET_HEIGHT // 48,000 bytes
     const val WHITE_CLIP_THRESHOLD = 215
 
+    /** Exact packed 1-bit byte length for a `[width] x [height]` frame (`((width + 7) / 8) * height`). */
+    fun packedByteCount(width: Int = TARGET_WIDTH, height: Int = TARGET_HEIGHT): Int =
+        ((width + 7) / 8) * height
+
     /**
      * Computes the crop rectangle (excluding top status bar and bottom navigation bar)
      * and the centered aspect-fit destination rectangle inside `[targetWidth] x [targetHeight]`.
@@ -207,12 +211,24 @@ object PhoneCastFrameProcessor {
         return Bitmap.createBitmap(pixels, width, height, Bitmap.Config.ARGB_8888)
     }
 
-    /** Encodes a packed 1-bit `480x800` frame as a 1-bit Windows BMP for X4 Pro `/Pictures`. */
+    /** Encodes a packed 1-bit frame as a 1-bit Windows BMP for the reader's `/Pictures` folder. */
     fun packed1BitToBmpBytes(
         packed: ByteArray,
         width: Int = TARGET_WIDTH,
         height: Int = TARGET_HEIGHT,
-    ): ByteArray = DeviceThumb.toBmp(packed, width, height)
+    ): ByteArray {
+        val packedStride = (width + 7) / 8
+        val bmpStride = DeviceThumb.strideOf(width)
+        require(packed.size >= packedStride * height) { "Packed 1-bit buffer too small for ${width}x$height" }
+        if (packedStride == bmpStride) {
+            return DeviceThumb.toBmp(packed, width, height)
+        }
+        val padded = ByteArray(bmpStride * height)
+        for (y in 0 until height) {
+            System.arraycopy(packed, y * packedStride, padded, y * bmpStride, packedStride)
+        }
+        return DeviceThumb.toBmp(padded, width, height)
+    }
 
     /** Encodes a packed 1-bit frame as a PNG thumbnail for local cache cards. */
     fun packed1BitToPngBytes(

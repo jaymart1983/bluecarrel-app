@@ -2,6 +2,7 @@ package dev.bluecarrel.app
 
 import dev.bluecarrel.app.usb.AndroidUsbCdcTransport
 import dev.bluecarrel.app.usb.Esp32S3SlipProtocol
+import dev.bluecarrel.app.usb.EspChip
 import dev.bluecarrel.app.usb.EspImageKind
 import dev.bluecarrel.app.usb.EspImageValidator
 import dev.bluecarrel.app.usb.FlashSegment
@@ -26,12 +27,30 @@ class Esp32S3UsbFlashTest {
 
     @Test
     fun validatesFullEsp32S3Image() {
-        val img = makeFakeFullImage(appSize = 4096)
+        val img = makeFakeFullImage(appSize = 4096, chipId = EspImageValidator.ESP32_S3_CHIP_ID)
         val validated = EspImageValidator.validate(img)
         assertEquals(EspImageKind.FULL_IMAGE, validated.kind)
+        assertEquals(EspChip.ESP32_S3, validated.chip)
         assertEquals(1, validated.segments.size)
         assertEquals(0x0, validated.segments[0].offset)
         assertEquals(img.size, validated.totalBytes)
+    }
+
+    @Test
+    fun validatesFullAndAppOnlyEsp32C3Images() {
+        val fullC3 = makeFakeFullImage(appSize = 4096, chipId = EspImageValidator.ESP32_C3_CHIP_ID)
+        val validatedFull = EspImageValidator.validate(fullC3, expectedChip = EspChip.ESP32_C3)
+        assertEquals(EspImageKind.FULL_IMAGE, validatedFull.kind)
+        assertEquals(EspChip.ESP32_C3, validatedFull.chip)
+        assertEquals(0x0, validatedFull.segments[0].offset)
+
+        val appC3 = makeFakeAppImage(size = 8192, chipId = EspImageValidator.ESP32_C3_CHIP_ID)
+        val validatedApp = EspImageValidator.validate(appC3)
+        assertEquals(EspImageKind.APP_ONLY, validatedApp.kind)
+        assertEquals(EspChip.ESP32_C3, validatedApp.chip)
+        assertEquals(2, validatedApp.segments.size)
+        assertEquals(EspImageValidator.OTADATA_OFFSET, validatedApp.segments[0].offset)
+        assertEquals(EspImageValidator.APP0_OFFSET, validatedApp.segments[1].offset)
     }
 
     @Test
@@ -44,6 +63,7 @@ class Esp32S3UsbFlashTest {
         buf[EspImageValidator.PARTITION_TABLE_OFFSET + 1] = 0x50.toByte()
         val validated = EspImageValidator.validate(buf)
         assertEquals(EspImageKind.FULL_IMAGE, validated.kind)
+        assertEquals(EspChip.ESP32_S3, validated.chip)
         assertEquals(0x0, validated.segments[0].offset)
     }
 
@@ -52,6 +72,7 @@ class Esp32S3UsbFlashTest {
         val app = makeFakeAppImage(size = 8192)
         val validated = EspImageValidator.validate(app)
         assertEquals(EspImageKind.APP_ONLY, validated.kind)
+        assertEquals(EspChip.ESP32_S3, validated.chip)
         assertEquals(2, validated.segments.size)
         assertEquals(EspImageValidator.OTADATA_OFFSET, validated.segments[0].offset)
         assertEquals(EspImageValidator.OTADATA_SIZE, validated.segments[0].data.size)
@@ -61,13 +82,22 @@ class Esp32S3UsbFlashTest {
     }
 
     @Test
-    fun rejectsWrongChipIdAndCorruptHeader() {
-        val c3App = makeFakeAppImage(size = 4096, chipId = 5)
+    fun rejectsChipMismatchUnsupportedChipAndCorruptHeader() {
+        val c3App = makeFakeAppImage(size = 4096, chipId = EspImageValidator.ESP32_C3_CHIP_ID)
         try {
-            EspImageValidator.validate(c3App)
-            fail("Expected ESP32-C3 image to be rejected")
+            EspImageValidator.validate(c3App, expectedChip = EspChip.ESP32_S3)
+            fail("Expected ESP32-C3 image to be rejected when ESP32-S3 is expected")
         } catch (e: IllegalArgumentException) {
+            assertTrue(e.message!!.contains("ESP32-C3"))
             assertTrue(e.message!!.contains("ESP32-S3"))
+        }
+
+        val origEsp32App = makeFakeAppImage(size = 4096, chipId = 0)
+        try {
+            EspImageValidator.validate(origEsp32App)
+            fail("Expected unsupported ESP32 (chip_id=0) image to be rejected")
+        } catch (e: IllegalArgumentException) {
+            assertTrue(e.message!!.contains("Unsupported ESP chip"))
         }
 
         val html = "<html>not firmware</html>".repeat(30).toByteArray()
@@ -80,17 +110,26 @@ class Esp32S3UsbFlashTest {
     }
 
     @Test
-    fun parsesFullImageFromSha256Sums() {
+    fun parsesFullImageFromSha256SumsForSingleAndMultiBoardReleases() {
         val sums = """
             866c8a5626dea9756afb6bd2740b0a002e0052153e2f534003c8a01be6c70a2c  bluecarrel-x4pro-20261204.1824-full.bin
+            1111111111111111111111111111111111111111111111111111111111111111  bluecarrel-x4_x3-20261204.1824-full.bin
+            2222222222222222222222222222222222222222222222222222222222222222  bluecarrel-papers3-20261204.1824-full.bin
             b197066c922cdf1b3c1b825b4931af7598f40198938dda0d892e5c6bcb19fbdf  bluecarrel-x4pro-20261204.1824.bin
-            f39ca9112a066fcced7da9057824e852d92936e8f81e75be00041067824ede376  bluecarrel-x4pro-20261204.1824.bin.sig
         """.trimIndent()
-        val found = EspImageValidator.findFullImageInSums(sums, "20261204.1824")
         assertEquals(
             "bluecarrel-x4pro-20261204.1824-full.bin" to "866c8a5626dea9756afb6bd2740b0a002e0052153e2f534003c8a01be6c70a2c",
-            found,
+            EspImageValidator.findFullImageInSums(sums, "20261204.1824", board = "x4pro"),
         )
+        assertEquals(
+            "bluecarrel-x4_x3-20261204.1824-full.bin" to "1111111111111111111111111111111111111111111111111111111111111111",
+            EspImageValidator.findFullImageInSums(sums, "20261204.1824", board = "x4"),
+        )
+        assertEquals(
+            "bluecarrel-papers3-20261204.1824-full.bin" to "2222222222222222222222222222222222222222222222222222222222222222",
+            EspImageValidator.findFullImageInSums(sums, "20261204.1824", board = "papers3"),
+        )
+        assertNull(EspImageValidator.findFullImageInSums(sums, "20261204.1824", board = "sticky"))
         assertNull(EspImageValidator.findFullImageInSums("not valid", "20261204.1824"))
     }
 
@@ -112,15 +151,17 @@ class Esp32S3UsbFlashTest {
         assertEquals(0xEF xor 0x12 xor 0x34, Esp32S3SlipProtocol.checksum(byteArrayOf(0x12, 0x34)))
     }
 
-    // --- End-to-end simulated ESP32-S3 ROM flashing tests ------------------------
+    // --- End-to-end simulated ESP32-S3 & ESP32-C3 ROM flashing tests -------------
 
     @Test
     fun endToEndConnectFlashVerifyAndRebootAgainstSimulatedRom() {
-        val fake = FakeEsp32S3RomTransport(chipMagic = Esp32S3SlipProtocol.ESP32_S3_MAGIC)
+        val fake = FakeEspRomTransport(chipMagic = Esp32S3SlipProtocol.ESP32_S3_MAGIC)
         val protocol = Esp32S3SlipProtocol(fake)
 
         val phases = mutableListOf<UsbFlashPhase>()
-        protocol.connectAndPrepare { phases += it.phase }
+        val detected = protocol.connectAndPrepare(expectedChip = EspChip.ESP32_S3) { phases += it.phase }
+        assertEquals(EspChip.ESP32_S3, detected)
+        assertEquals(EspChip.ESP32_S3, protocol.detectedChip)
 
         assertTrue("Expected USB-JTAG reset DTR/RTS sequence", fake.dtrRtsHistory.size >= 4)
         assertTrue("Expected RTC WDT disabled", fake.writtenRegs.containsKey(Esp32S3SlipProtocol.RTC_CNTL_WDTCONFIG0_REG))
@@ -147,21 +188,56 @@ class Esp32S3UsbFlashTest {
     }
 
     @Test
-    fun abortsImmediatelyOnNonEsp32S3Chip() {
-        val fake = FakeEsp32S3RomTransport(chipMagic = 0x6921506F) // ESP32-C3 magic
-        val protocol = Esp32S3SlipProtocol(fake)
+    fun endToEndConnectFlashVerifyAndRebootAgainstSimulatedEsp32C3Rom() {
+        for (c3Magic in listOf(Esp32S3SlipProtocol.ESP32_C3_MAGIC_ECO1, Esp32S3SlipProtocol.ESP32_C3_MAGIC_ECO3)) {
+            val fake = FakeEspRomTransport(chipMagic = c3Magic)
+            val protocol = Esp32S3SlipProtocol(fake)
+
+            val detected = protocol.connectAndPrepare(expectedChip = EspChip.ESP32_C3)
+            assertEquals(EspChip.ESP32_C3, detected)
+            assertTrue("Expected C3 RTC WDT disabled", fake.writtenRegs.containsKey(Esp32S3SlipProtocol.ESP32_C3_RTC_CNTL_WDTCONFIG0_REG))
+            assertTrue("Expected C3 SWD auto-feed enabled", fake.writtenRegs.containsKey(Esp32S3SlipProtocol.ESP32_C3_RTC_CNTL_SWD_CONF_REG))
+            assertTrue("Expected SPI_ATTACH on C3", fake.spiAttached)
+
+            val payload = ByteArray(6_144) { ((it * 17 + 3) and 0xFF).toByte() }
+            val seg = FlashSegment(offset = 0x0, data = payload, label = "full image")
+            protocol.flashAndReboot(listOf(seg))
+
+            assertArrayEquals(payload, fake.flashedSegments[0x0])
+            assertTrue(
+                "Expected C3 force-download bit cleared before reset",
+                fake.writtenRegs.containsKey(Esp32S3SlipProtocol.ESP32_C3_RTC_CNTL_OPTION1_REG),
+            )
+        }
+    }
+
+    @Test
+    fun abortsBeforeTouchingFlashOnChipMismatchOrUnknownMagic() {
+        val fakeC3 = FakeEspRomTransport(chipMagic = Esp32S3SlipProtocol.ESP32_C3_MAGIC_ECO1)
+        val mismatchProtocol = Esp32S3SlipProtocol(fakeC3)
         try {
-            protocol.connectAndPrepare()
-            fail("Expected non-ESP32-S3 chip to be rejected")
+            mismatchProtocol.connectAndPrepare(expectedChip = EspChip.ESP32_S3)
+            fail("Expected chip mismatch to throw ChipMismatchException")
+        } catch (e: Esp32S3SlipProtocol.ChipMismatchException) {
+            assertEquals(EspChip.ESP32_C3, e.detected)
+            assertEquals(EspChip.ESP32_S3, e.expected)
+            assertFalse("Must not touch SPI flash on mismatch", fakeC3.spiAttached)
+        }
+
+        val fakeUnknown = FakeEspRomTransport(chipMagic = 0x00F01D83) // original ESP32
+        val unknownProtocol = Esp32S3SlipProtocol(fakeUnknown)
+        try {
+            unknownProtocol.connectAndPrepare()
+            fail("Expected unsupported chip magic to be rejected")
         } catch (e: Esp32S3SlipProtocol.FlashException) {
-            assertTrue(e.message!!.contains("ESP32-S3"))
-            assertTrue("Must not touch SPI flash on wrong chip", !fake.spiAttached)
+            assertTrue(e.message!!.contains("Unsupported chip"))
+            assertFalse("Must not touch SPI flash on unknown chip", fakeUnknown.spiAttached)
         }
     }
 
     @Test
     fun failsWhenRomMd5DoesNotMatch() {
-        val fake = FakeEsp32S3RomTransport(corruptMd5 = true)
+        val fake = FakeEspRomTransport(corruptMd5 = true)
         val protocol = Esp32S3SlipProtocol(fake)
         protocol.connectAndPrepare()
         val seg = FlashSegment(offset = 0x0, data = ByteArray(2048) { 0x42 }, label = "test")
@@ -202,9 +278,9 @@ class Esp32S3UsbFlashTest {
     }
 
     /**
-     * Stateful fake ESP32-S3 ROM bootloader speaking SLIP over fragmented 64-byte USB reads.
+     * Stateful fake ESP32-S3 / ESP32-C3 ROM bootloader speaking SLIP over fragmented 64-byte USB reads.
      */
-    private class FakeEsp32S3RomTransport(
+    private class FakeEspRomTransport(
         private val chipMagic: Int = Esp32S3SlipProtocol.ESP32_S3_MAGIC,
         private val corruptMd5: Boolean = false,
     ) : UsbSerialTransport {
@@ -247,7 +323,7 @@ class Esp32S3UsbFlashTest {
             when (op) {
                 Esp32S3SlipProtocol.OP_SYNC -> {
                     // Simulate noisy boot text before SLIP frames, plus 8 sync replies like real ROM.
-                    "ESP-ROM:esp32s3-20210327\r\n".toByteArray().forEach { txToHost.addLast(it) }
+                    "ESP-ROM:esp32-20210327\r\n".toByteArray().forEach { txToHost.addLast(it) }
                     repeat(8) { enqueueReply(op, value = 0, body = ByteArray(0)) }
                 }
                 Esp32S3SlipProtocol.OP_READ_REG -> {
@@ -255,6 +331,7 @@ class Esp32S3UsbFlashTest {
                     val v = when (addr) {
                         Esp32S3SlipProtocol.CHIP_DETECT_MAGIC_REG_ADDR -> chipMagic
                         Esp32S3SlipProtocol.UARTDEV_BUF_NO -> Esp32S3SlipProtocol.UARTDEV_BUF_NO_USB_JTAG_SERIAL
+                        Esp32S3SlipProtocol.ESP32_C3_UARTDEV_BUF_NO -> Esp32S3SlipProtocol.ESP32_C3_UARTDEV_BUF_NO_USB_JTAG_SERIAL
                         else -> writtenRegs[addr] ?: 0
                     }
                     enqueueReply(op, value = v, body = ByteArray(0))
@@ -433,8 +510,10 @@ class Esp32S3UsbFlashTest {
         assertTrue(withSupported.usbConnected)
         assertEquals(2, withSupported.supportedUsbReaders.size)
         assertEquals(x4Tiny.deviceName, withSupported.activeUsbReader?.deviceName)
-        assertEquals("Xteink X4 Pro", x4Tiny.displayTitle)
+        assertTrue(x4Tiny.displayTitle.contains("ESP32-S3 / C3"))
         assertTrue(x4Rom.subtitle.contains("bootloader ready"))
+        val c3Named = x4Tiny.copy(productName = "ESP32-C3 USB Serial")
+        assertEquals(EspChip.ESP32_C3, c3Named.hintedChip)
     }
 
     @Test

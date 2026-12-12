@@ -420,11 +420,21 @@ data class UiState(
     val firmwareProgress: FirmwareProgress? = null,
     /** A firmware check is running; the Firmware screen waits on it before offering Install. */
     val firmwareChecking: Boolean = false,
+    /** Full parsed `firmware.json` (including all per-board entries for the USB-C model selector). */
+    val rawFirmwareManifest: FirmwareManifest? = null,
+    /** True when [latestFirmware] came from a GitHub pre-release (`-test`). */
+    val latestFirmwareIsPrerelease: Boolean = false,
+    /** GitHub release tag when resolved via the Releases API, or null. */
+    val latestFirmwareReleaseTag: String? = null,
     /** Connected USB-C CDC devices (Espressif first), for USB-C flashing. */
     val usbReaders: List<UsbReaderInfo> = emptyList(),
     /** USB deviceName explicitly selected via the USB picker (or auto-matched), or null. */
     val selectedUsbDeviceName: String? = null,
-    /** Active USB-C ESP32-S3 flashing operation, or null when idle. */
+    /** Selected reader model id for USB-C flashing (defaults to paired reader board or `"x4pro"`). */
+    val selectedUsbBoardId: String = BoardCatalog.DEFAULT_BOARD_ID,
+    /** Last chip auto-detected over USB-C ROM `READ_REG(0x40001000)` (`ESP32_S3` or `ESP32_C3`). */
+    val usbDetectedChip: EspChip? = null,
+    /** Active USB-C ESP32-S3 / ESP32-C3 flashing operation, or null when idle. */
     val usbFlashProgress: UsbFlashProgress? = null,
     /** Outcome note of the most recent USB-C flash attempt. */
     val usbFlashStatus: String? = null,
@@ -529,15 +539,39 @@ data class UiState(
     val readingSyncedProgress: Progress? = null,
     /** Uncompressed P-256 `device_pubkey` (130 hex chars) for the paired reader, persisted across sleep. */
     val readerDevicePubKey: String? = null,
+    /** Board id, screen geometry (`screen_width × screen_height`), and MCU of the paired reader, persisted across sleep. */
+    val readerHardware: ReaderHardwareInfo = ReaderHardwareInfo(),
     /** Remote Reader / CarrelCast / Phone Cast live preview, text-sizing, and capture/cache state. */
     val remote: RemoteReaderUiState = RemoteReaderUiState(),
 ) {
     val connected: Boolean get() = connection == BleConnection.CONNECTED
 
-    /** True when the paired X4 Pro advertises BCE1 device-bound encryption support (`bce_v1`). */
+    /** Paired reader's portrait width in pixels (falls back to 480 when unknown). */
+    val readerScreenWidth: Int get() = readerHardware.effectiveWidth
+
+    /** Paired reader's portrait height in pixels (falls back to 800 when unknown). */
+    val readerScreenHeight: Int get() = readerHardware.effectiveHeight
+
+    /** Reader model choices for the USB-C flasher, dynamically enriched from `firmware.json`. */
+    val readerBoardOptions: List<ReaderBoardOption>
+        get() = BoardCatalog.optionsFromManifest(rawFirmwareManifest)
+
+    /** Currently selected reader model in the USB-C flasher. */
+    val selectedUsbBoard: ReaderBoardOption
+        get() = readerBoardOptions.firstOrNull { it.id == selectedUsbBoardId } ?: readerBoardOptions.first()
+
+    /** Auto-detected USB chip (from ROM probe or USB product string hint), or null when unknown. */
+    val effectiveUsbChip: EspChip?
+        get() = usbDetectedChip ?: activeUsbReader?.hintedChip
+
+    /** CarrelCast display presets including the dynamic "Paired Reader" profile sized to the paired reader. */
+    val remoteDisplayProfiles: List<RemoteDisplayProfile>
+        get() = RemoteDisplayProfile.presetsFor(readerHardware)
+
+    /** True when the paired reader advertises BCE1 device-bound encryption support (`bce_v1`). */
     val readerSupportsBceV1: Boolean get() = BleClient.FEATURE_BCE_V1 in readerFeatures
 
-    /** True when the paired X4 Pro advertises `pagebook` playback support. */
+    /** True when the paired reader advertises `pagebook` playback support. */
     val readerSupportsPagebook: Boolean get() = BleClient.FEATURE_PAGEBOOK in readerFeatures
 
     /** All configured CarrelCast server book sources with valid URLs. */
@@ -1116,15 +1150,19 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             // whatever changed in the meantime.
             val config = settings.config.first()
             val storedPubKey = runCatching { settings.loadPairedDevicePubKey() }.getOrNull()
+            val storedHardware = runCatching { settings.loadPairedReaderHardware() }.getOrDefault(ReaderHardwareInfo())
             val storedName = runCatching { pairingStore.deviceName.first() }.getOrDefault("")
             val sources = withContext(Dispatchers.IO) { bookSourceStore.list() }
             val catalogSources = sources.filter { it.type != BookSourceType.CARRELCAST }
             val defaultSourceId = if (config.serverConfigured || catalogSources.isEmpty()) "cwa" else catalogSources.first().id
             val defaultCarrelCastId = sources.firstOrNull { it.type == BookSourceType.CARRELCAST }?.id
+            PhoneCastService.setTargetDimensions(storedHardware.effectiveWidth, storedHardware.effectiveHeight)
             _state.value = _state.value.copy(
                 config = config,
                 deviceName = storedName,
                 readerDevicePubKey = storedPubKey,
+                readerHardware = storedHardware,
+                selectedUsbBoardId = storedHardware.canonicalBoard ?: BoardCatalog.DEFAULT_BOARD_ID,
                 permissionsGranted = BlePermissions.granted(getApplication()),
                 pairing = if (identity != null) PairingState.TRUSTED else PairingState.UNPAIRED,
                 hasStoredPairing = identity != null,
@@ -1398,8 +1436,14 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         val prev = _state.value.config
         val remoteChanged = prev.remoteReaderBase != c.remoteReaderBase ||
             prev.remoteReaderToken.trim() != c.remoteReaderToken.trim()
+        val updatesChanged = prev.updatesUrl.trim() != c.updatesUrl.trim() ||
+            prev.includeTestFirmware != c.includeTestFirmware
         settings.save(c)
         _state.value = _state.value.copy(config = c, message = "Settings saved")
+        if (updatesChanged) {
+            lastFirmwareCheckAt = 0L
+            checkFirmware(readReader = false)
+        }
         if (remoteChanged) {
             if (!c.remoteReaderConfigured) {
                 stopRemoteStream(pausedForCapture = false)
@@ -1418,6 +1462,19 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         val next = _state.value.config.copy(encryptBooksForReader = enabled)
         settings.save(next)
         _state.update { it.copy(config = next) }
+    }
+
+    fun setIncludeTestFirmware(enabled: Boolean) = viewModelScope.launch {
+        val next = _state.value.config.copy(includeTestFirmware = enabled)
+        settings.save(next)
+        _state.update { it.copy(config = next) }
+        lastFirmwareCheckAt = 0L
+        checkFirmware(readReader = false)
+    }
+
+    fun selectUsbBoard(boardId: String) {
+        val normalized = BoardCatalog.canonicalize(boardId) ?: boardId.trim().lowercase()
+        _state.update { it.copy(selectedUsbBoardId = normalized) }
     }
 
     fun dismissRemoveOpenPrompt() {
@@ -2190,6 +2247,11 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         }
         runCatching { pairingStore.clear() }
         runCatching { settings.setPairedDevicePubKey(null) }
+        runCatching { settings.setPairedReaderHardware(null) }
+        PhoneCastService.setTargetDimensions(
+            ReaderHardwareInfo.DEFAULT_SCREEN_WIDTH,
+            ReaderHardwareInfo.DEFAULT_SCREEN_HEIGHT,
+        )
         ReaderPresence.unregister(getApplication())
         ble.disconnect()
         invalidateReaderListing()
@@ -2199,6 +2261,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             hasStoredPairing = false,
             storedHostId = null,
             readerDevicePubKey = null,
+            readerHardware = ReaderHardwareInfo(),
             authorized = false,
             pairing = PairingState.UNPAIRED,
             link = LinkStatus(LinkStage.IDLE),
@@ -3372,6 +3435,24 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 _state.update { it.copy(readerDevicePubKey = pubKey) }
             }
             viewModelScope.launch { runCatching { settings.setPairedDevicePubKey(pubKey) } }
+        }
+        val incomingHw = BleClient.parseAboutHardware(about)
+        if (incomingHw.isPopulated) {
+            val mergedHw = _state.value.readerHardware.mergeFrom(incomingHw)
+            if (mergedHw != _state.value.readerHardware) {
+                _state.update { s ->
+                    val nextUsbBoard = mergedHw.canonicalBoard?.takeIf {
+                        s.selectedUsbBoardId == BoardCatalog.DEFAULT_BOARD_ID ||
+                            s.selectedUsbBoardId == s.readerHardware.canonicalBoard
+                    } ?: s.selectedUsbBoardId
+                    s.copy(
+                        readerHardware = mergedHw,
+                        selectedUsbBoardId = nextUsbBoard,
+                    )
+                }
+                PhoneCastService.setTargetDimensions(mergedHw.effectiveWidth, mergedHw.effectiveHeight)
+                viewModelScope.launch { runCatching { settings.setPairedReaderHardware(mergedHw) } }
+            }
         }
         if (_state.value.readerFeatures != features) _state.value = _state.value.copy(readerFeatures = features)
         // How often the reader comes back while a book is open. Kept so the UI can
@@ -5573,13 +5654,16 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
      * older than the version report).
      */
     fun checkFirmware(readReader: Boolean = true, freshAbout: Boolean = true) = viewModelScope.launch {
-        val base = _state.value.config.effectiveUpdatesUrl.trimEnd('/')
+        val cfg = _state.value.config
+        val base = cfg.effectiveUpdatesUrl.trimEnd('/')
         _state.value = _state.value.copy(firmwareChecking = true)
         // No update page set: nothing to fetch. The reader half still runs.
-        val manifest = if (base.isBlank()) null
+        val resolvedDeferred = if (base.isBlank()) null
         else async {
             runCatching {
-                traced<FirmwareManifest>("firmware page") { withContext(Dispatchers.IO) { fetchManifest(base) } }
+                traced<ResolvedFirmwarePage>("firmware page") {
+                    withContext(Dispatchers.IO) { fetchResolvedManifest(cfg) }
+                }
             }
         }
         val linked = _state.value.connected && _state.value.authorized
@@ -5605,8 +5689,33 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             ?: (about == null && _state.value.readerUpdateStaged)
         val atSleep = aboutDoc?.optBoolean("install_at_sleep", false)
             ?: (about == null && _state.value.readerInstallAtSleep)
-        val m = manifest?.await()
-        val latest = if (base.isBlank()) null else m?.getOrNull() ?: _state.value.latestFirmware
+        val resolvedRes = resolvedDeferred?.await()
+        val resolved = resolvedRes?.getOrNull()
+        val targetBoard = _state.value.readerHardware.board
+        val boardManifest = resolved?.manifest?.resolveForBoard(targetBoard)
+        val latest = when {
+            base.isBlank() -> null
+            resolved != null -> boardManifest
+            else -> _state.value.latestFirmware
+        }
+        val checkNote = when {
+            base.isBlank() -> HTTPS_REQUIRED
+            resolvedRes?.isFailure == true -> {
+                val e = resolvedRes.exceptionOrNull()
+                when (e) {
+                    is RateLimited -> "Rate limited by GitHub — try again later"
+                    is IllegalArgumentException -> e.message
+                    else -> if (cfg.usesGitHubPrereleaseFirmware) {
+                        "Could not reach GitHub firmware releases"
+                    } else {
+                        "Could not reach the update page ($base)"
+                    }
+                }
+            }
+            resolved != null && boardManifest == null ->
+                "No firmware for ${BoardCatalog.displayNameFor(targetBoard) ?: targetBoard} in ${resolved.manifest.version}"
+            else -> null
+        }
         // An image already waiting on the reader blocks a send only when it IS the
         // newest build. An older one is stale -- say, left staged after its prompt was
         // dismissed while a newer build went up -- and sending the new image
@@ -5618,12 +5727,11 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         _state.value = _state.value.copy(
             readerFirmware = running,
             readerFirmwareTooOld = tooOld,
+            rawFirmwareManifest = resolved?.manifest ?: _state.value.rawFirmwareManifest,
             latestFirmware = latest,
-            firmwareCheckNote = if (base.isBlank()) HTTPS_REQUIRED
-            else m?.exceptionOrNull()?.let { e ->
-                // "Unsigned firmware" / "malformed firmware.json" say more than "unreachable".
-                if (e is IllegalArgumentException) e.message else "Could not reach the update page ($base)"
-            },
+            latestFirmwareIsPrerelease = resolved?.isPrerelease ?: _state.value.latestFirmwareIsPrerelease,
+            latestFirmwareReleaseTag = resolved?.releaseTag ?: _state.value.latestFirmwareReleaseTag,
+            firmwareCheckNote = checkNote,
             // Stamps are yyyyMMdd.HHmm, so string order is build order.
             firmwareUpdateAvailable = latest != null && (running?.let { it < latest.version } ?: tooOld),
             readerUpdateStaged = staged,
@@ -5754,20 +5862,40 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
      */
     fun installLatestFirmware() = viewModelScope.launch {
         if (_state.value.firmwareProgress != null) return@launch
-        val base = _state.value.config.effectiveUpdatesUrl.trimEnd('/')
+        val cfg = _state.value.config
+        val base = cfg.effectiveUpdatesUrl.trimEnd('/')
         // Also reached from background resumes and auto-download: stay quiet.
         if (base.isBlank()) return@launch
         _state.value = _state.value.copy(firmwareProgress = FirmwareProgress("", FirmwarePhase.DOWNLOADING))
         // Re-read the update page before anything else. The manifest in state can
         // predate the newest build on the page.
-        val m = runCatching { withContext(Dispatchers.IO) { fetchManifest(base) } }.getOrElse {
+        val resolved = runCatching { withContext(Dispatchers.IO) { fetchResolvedManifest(cfg) } }.getOrElse {
             _state.value = _state.value.copy(
                 firmwareProgress = null,
-                message = if (it is IllegalArgumentException) it.message else "Could not reach the update page ($base)",
+                message = when (it) {
+                    is RateLimited -> "Rate limited by GitHub — try again later"
+                    is IllegalArgumentException -> it.message
+                    else -> "Could not reach the update page ($base)"
+                },
             )
             return@launch
         }
-        _state.value = _state.value.copy(latestFirmware = m)
+        val targetBoard = _state.value.readerHardware.board
+        val m = resolved.manifest.resolveForBoard(targetBoard)
+        if (m == null) {
+            _state.value = _state.value.copy(
+                firmwareProgress = null,
+                rawFirmwareManifest = resolved.manifest,
+                message = "No firmware for ${BoardCatalog.displayNameFor(targetBoard) ?: targetBoard} in ${resolved.manifest.version}",
+            )
+            return@launch
+        }
+        _state.value = _state.value.copy(
+            rawFirmwareManifest = resolved.manifest,
+            latestFirmware = m,
+            latestFirmwareIsPrerelease = resolved.isPrerelease,
+            latestFirmwareReleaseTag = resolved.releaseTag,
+        )
         val running = _state.value.readerFirmware
         if (running != null && running >= m.version) {
             _state.value = _state.value.copy(
@@ -5777,7 +5905,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             )
             return@launch
         }
-        val url = "$base/${m.file}"
+        val url = "${resolved.downloadBaseUrl}/${m.file}"
         val target = File(getApplication<Application>().cacheDir, "firmware-latest.bin")
         val label = "Firmware ${m.version}"
         val downloading = "Downloading firmware ${m.version}…"
@@ -5788,6 +5916,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             withContext(Dispatchers.IO) {
                 http.newCall(okhttp3.Request.Builder().url(url).build()).execute().use { r ->
                     if (!r.isSuccessful) error("HTTP ${r.code}")
+                    requireHttpsResponse(r)
                     // Never more than the manifest says, and never over 8 MB.
                     val cap = minOf(m.size, HttpGuard.FIRMWARE_MAX)
                     HttpGuard.checkDeclared(r, cap, "Firmware image")
@@ -5851,9 +5980,50 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         uploadFirmware(target, label, m.version, m.signature)
     }
 
-    private fun fetchManifest(base: String): FirmwareManifest =
-        http.newCall(okhttp3.Request.Builder().url("$base/firmware.json").build()).execute().use { r ->
+    private data class ResolvedFirmwarePage(
+        val manifest: FirmwareManifest,
+        val downloadBaseUrl: String,
+        val isPrerelease: Boolean = false,
+        val releaseTag: String? = null,
+    )
+
+    private fun fetchResolvedManifest(config: Config): ResolvedFirmwarePage {
+        val custom = config.updatesUrl.trim().trimEnd('/')
+        if (custom.isNotEmpty()) {
+            require(HttpGuard.isHttps(custom)) { HTTPS_REQUIRED }
+            val manifest = fetchManifestFromUrl("$custom/firmware.json").copy(downloadBaseUrl = custom)
+            return ResolvedFirmwarePage(manifest = manifest, downloadBaseUrl = custom)
+        }
+        if (config.includeTestFirmware) {
+            val req = okhttp3.Request.Builder()
+                .url(FIRMWARE_RELEASES_API)
+                .header("Accept", "application/vnd.github+json")
+                .header("User-Agent", "Bluecarrel/${BuildConfig.VERSION_NAME}")
+                .build()
+            val releasesJson = http.newCall(req).execute().use { r ->
+                if (r.code == 403 || r.code == 429) throw RateLimited()
+                if (!r.isSuccessful) error("HTTP ${r.code}")
+                requireHttpsResponse(r)
+                HttpGuard.string(r, HttpGuard.RELEASES_MAX, "GitHub firmware releases")
+            }
+            val source = FirmwareReleaseSource.newestFromReleasesJson(releasesJson, includePrereleases = true)
+            val manifest = fetchManifestFromUrl(source.manifestUrl).copy(downloadBaseUrl = source.downloadBaseUrl)
+            return ResolvedFirmwarePage(
+                manifest = manifest,
+                downloadBaseUrl = source.downloadBaseUrl,
+                isPrerelease = source.isPrerelease,
+                releaseTag = source.tag,
+            )
+        }
+        val base = DEFAULT_UPDATES_URL.trimEnd('/')
+        val manifest = fetchManifestFromUrl("$base/firmware.json").copy(downloadBaseUrl = base)
+        return ResolvedFirmwarePage(manifest = manifest, downloadBaseUrl = base)
+    }
+
+    private fun fetchManifestFromUrl(manifestUrl: String): FirmwareManifest =
+        http.newCall(okhttp3.Request.Builder().url(manifestUrl).build()).execute().use { r ->
             if (!r.isSuccessful) error("HTTP ${r.code}")
+            requireHttpsResponse(r)
             FirmwareManifest.parse(HttpGuard.string(r, HttpGuard.MANIFEST_MAX, "firmware.json"))
         }
 
@@ -5865,9 +6035,11 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             val stillPresent = s.selectedUsbDeviceName?.takeIf { sel ->
                 found.any { it.deviceName == sel && it.isSupported }
             }
+            val anySupported = found.any { it.isSupported }
             s.copy(
                 usbReaders = found,
                 selectedUsbDeviceName = stillPresent,
+                usbDetectedChip = if (anySupported) s.usbDetectedChip else null,
             )
         }
     }
@@ -5884,7 +6056,9 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             return@launch
         }
         if (!chosen.isSupported) {
-            _state.update { it.copy(message = "Unsupported USB device — only Xteink X4 Pro (ESP32-S3) is supported") }
+            _state.update {
+                it.copy(message = "Unsupported USB device — only Espressif ESP32-S3 / ESP32-C3 readers are supported")
+            }
             return@launch
         }
         val granted = runCatching {
@@ -5895,6 +6069,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             _state.update {
                 it.copy(
                     selectedUsbDeviceName = deviceName,
+                    usbDetectedChip = chosen.hintedChip ?: it.usbDetectedChip,
                     message = "Connected to ${chosen.displayTitle} over USB-C",
                 )
             }
@@ -5905,18 +6080,21 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     /**
-     * Downloads the latest `-full.bin` release image from the update page, verifies its
-     * SHA-256 against `SHA256SUMS` and its ESP32-S3 headers, and flashes it over USB-C.
+     * Downloads the latest `-full.bin` release image for [boardId] from the update page, verifies
+     * its SHA-256 and its ESP32-S3 / ESP32-C3 headers, and flashes it over USB-C with MD5 verification.
      */
-    fun flashLatestFirmwareOverUsb() = viewModelScope.launch {
+    fun flashLatestFirmwareOverUsb(boardId: String = _state.value.selectedUsbBoardId) = viewModelScope.launch {
         if (_state.value.usbFlashProgress != null) return@launch
-        val base = _state.value.config.effectiveUpdatesUrl.trimEnd('/')
+        val cfg = _state.value.config
+        val base = cfg.effectiveUpdatesUrl.trimEnd('/')
         if (base.isBlank()) {
             setUsbFlashError("Set an https:// update page in Settings")
             return@launch
         }
+        val targetBoardId = BoardCatalog.canonicalize(boardId) ?: boardId.trim().lowercase()
         _state.update {
             it.copy(
+                selectedUsbBoardId = targetBoardId,
                 usbFlashProgress = UsbFlashProgress(UsbFlashPhase.DOWNLOADING, "Checking release manifest…"),
                 usbFlashStatus = null,
                 usbFlashError = false,
@@ -5924,29 +6102,52 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         }
         val prepared = runCatching {
             withContext(Dispatchers.IO) {
-                val manifest = fetchManifest(base)
-                val sumsText = http.newCall(okhttp3.Request.Builder().url("$base/SHA256SUMS").build()).execute().use { r ->
-                    if (!r.isSuccessful) error("Could not read SHA256SUMS (HTTP ${r.code})")
-                    HttpGuard.string(r, HttpGuard.SUMS_MAX, "SHA256SUMS")
+                val resolved = fetchResolvedManifest(cfg)
+                val boardOptions = BoardCatalog.optionsFromManifest(resolved.manifest)
+                val boardOpt = boardOptions.firstOrNull { it.id == targetBoardId }
+                    ?: boardOptions.first()
+                val boardManifest = resolved.manifest.resolveForBoard(targetBoardId)
+                    ?: error("Release ${resolved.manifest.version} has no firmware for ${boardOpt.displayName}")
+
+                val (fullFile, expectedSha) = if (
+                    boardManifest.fullFile != null && boardManifest.fullSha256 != null
+                ) {
+                    boardManifest.fullFile to boardManifest.fullSha256
+                } else {
+                    val sumsText = http.newCall(
+                        okhttp3.Request.Builder().url("${resolved.downloadBaseUrl}/SHA256SUMS").build()
+                    ).execute().use { r ->
+                        if (!r.isSuccessful) error("Could not read SHA256SUMS (HTTP ${r.code})")
+                        requireHttpsResponse(r)
+                        HttpGuard.string(r, HttpGuard.SUMS_MAX, "SHA256SUMS")
+                    }
+                    if (boardManifest.fullFile != null) {
+                        val sha = EspImageValidator.findDigestInSums(sumsText, boardManifest.fullFile)
+                            ?: error("SHA256SUMS has no digest for ${boardManifest.fullFile}")
+                        boardManifest.fullFile to sha
+                    } else {
+                        EspImageValidator.findFullImageInSums(sumsText, boardManifest.version, targetBoardId)
+                            ?: error("Release ${boardManifest.version} has no -full.bin entry for ${boardOpt.displayName} in SHA256SUMS")
+                    }
                 }
-                val (fullFile, expectedSha) = EspImageValidator.findFullImageInSums(sumsText, manifest.version)
-                    ?: error("Release ${manifest.version} has no -full.bin entry in SHA256SUMS")
-                val fullUrl = "$base/$fullFile"
-                val bytes = downloadVerifiedBytes(fullUrl, expectedSha, "Bluecarrel ${manifest.version} (full)")
-                val validated = EspImageValidator.validate(bytes)
-                validated to "Bluecarrel ${manifest.version}"
+                val fullUrl = "${resolved.downloadBaseUrl}/$fullFile"
+                val label = "Bluecarrel ${boardOpt.displayName} ${boardManifest.version}"
+                val bytes = downloadVerifiedBytes(fullUrl, expectedSha, "$label (full)")
+                val expectedChip = EspChip.fromMcuId(boardOpt.mcu)
+                val validated = EspImageValidator.validate(bytes, expectedChip = expectedChip)
+                Triple(validated, label, boardOpt.flashSizeBytes)
             }
         }
-        val (validated, label) = prepared.getOrElse { e ->
+        val (validated, label, flashSizeBytes) = prepared.getOrElse { e ->
             setUsbFlashError("Download failed: ${e.message ?: "unknown error"}")
             return@launch
         }
-        flashValidatedBytesOverUsb(validated, label)
+        flashValidatedBytesOverUsb(validated, label, flashSizeBytes)
     }
 
     /**
      * Reads a user-picked `.bin` file (full image or app-only image), validates its
-     * ESP32-S3 headers, and flashes it over USB-C.
+     * ESP32-S3 or ESP32-C3 headers, and flashes it over USB-C.
      */
     fun flashLocalFirmwareOverUsb(uri: Uri, displayName: String) = viewModelScope.launch {
         if (_state.value.usbFlashProgress != null) return@launch
@@ -5972,12 +6173,14 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             setUsbFlashError("Invalid image: ${e.message ?: "unknown error"}")
             return@launch
         }
-        flashValidatedBytesOverUsb(validated, displayName)
+        val flashSizeBytes = _state.value.selectedUsbBoard.flashSizeBytes
+        flashValidatedBytesOverUsb(validated, displayName, flashSizeBytes)
     }
 
     private fun downloadVerifiedBytes(url: String, expectedSha256: String, label: String): ByteArray {
         http.newCall(okhttp3.Request.Builder().url(url).build()).execute().use { r ->
             if (!r.isSuccessful) error("HTTP ${r.code} downloading $label")
+            requireHttpsResponse(r)
             HttpGuard.checkDeclared(r, EspImageValidator.MAX_FULL_IMAGE_BYTES.toLong(), label)
             val body = r.body ?: error("Empty download body")
             val total = body.contentLength()
@@ -6024,7 +6227,11 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    private suspend fun flashValidatedBytesOverUsb(validated: ValidatedEspImage, label: String) {
+    private suspend fun flashValidatedBytesOverUsb(
+        validated: ValidatedEspImage,
+        label: String,
+        flashSizeBytes: Int = Esp32S3SlipProtocol.DEFAULT_FLASH_SIZE_BYTES,
+    ) {
         val preferredName = _state.value.activeUsbReader?.deviceName
         val outcome = runCatching {
             val transport = AndroidUsbCdcTransport.openForFlashing(
@@ -6036,30 +6243,36 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             withContext(Dispatchers.IO) {
                 transport.use { t ->
                     val protocol = Esp32S3SlipProtocol(t)
-                    protocol.connectAndPrepare { p ->
+                    val detected = protocol.connectAndPrepare(
+                        flashSizeBytes = flashSizeBytes,
+                        expectedChip = validated.chip,
+                    ) { p ->
                         _state.update { it.copy(usbFlashProgress = p) }
                     }
+                    _state.update { it.copy(usbDetectedChip = detected) }
                     protocol.flashAndReboot(validated.segments) { p ->
                         _state.update { it.copy(usbFlashProgress = p) }
                     }
+                    detected
                 }
             }
         }
         refreshUsbReaders()
         outcome.fold(
-            onSuccess = {
+            onSuccess = { detectedChip ->
                 val kindLabel = if (validated.kind == EspImageKind.FULL_IMAGE) "full image" else "app image"
                 val shouldAutoPair = BlePermissions.granted(getApplication()) &&
                     (validated.kind == EspImageKind.FULL_IMAGE || !_state.value.hasStoredPairing)
                 val done = if (shouldAutoPair) {
-                    "Flashed $label ($kindLabel) and verified via MD5. " +
+                    "Flashed $label (${detectedChip.displayName} $kindLabel) and verified via MD5. " +
                         "Waiting for reboot to start Bluetooth pairing over USB-C…"
                 } else {
-                    "Flashed $label ($kindLabel) and verified via MD5. " +
+                    "Flashed $label (${detectedChip.displayName} $kindLabel) and verified via MD5. " +
                         "The reader is rebooting — pair from Settings once it wakes."
                 }
                 _state.update {
                     it.copy(
+                        usbDetectedChip = detectedChip,
                         usbFlashProgress = null,
                         usbFlashStatus = done,
                         usbFlashError = false,
@@ -6070,12 +6283,15 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                     pairOverUsb(
                         waitForReboot = true,
                         clearExistingPairing = validated.kind == EspImageKind.FULL_IMAGE,
-                        fallbackNote = "Flashed $label ($kindLabel) and verified via MD5. " +
+                        fallbackNote = "Flashed $label (${detectedChip.displayName} $kindLabel) and verified via MD5. " +
                             "Pair from Settings once the reader wakes.",
                     )
                 }
             },
             onFailure = { e ->
+                if (e is Esp32S3SlipProtocol.ChipMismatchException) {
+                    _state.update { it.copy(usbDetectedChip = e.detected) }
+                }
                 setUsbFlashError("USB flash failed: ${e.message ?: "unknown error"}")
             },
         )
@@ -8512,7 +8728,13 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             _state.update { it.copy(message = "Enable Screen Capture in Phone Cast first") }
             return@launch
         }
-        val packed = svc.turnPageAndCapture(targetPackage = targetPackage, direction = direction)
+        val s = _state.value
+        val packed = svc.turnPageAndCapture(
+            targetPackage = targetPackage,
+            direction = direction,
+            targetWidth = s.readerScreenWidth,
+            targetHeight = s.readerScreenHeight,
+        )
         if (packed == null) {
             val err = PhoneCastService.state.value.error
             if (!err.isNullOrBlank()) _state.update { it.copy(message = err) }
@@ -8522,7 +8744,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     fun sendPhoneCastFrameAsBmp() = viewModelScope.launch {
         val s = _state.value
         if (!s.canSendPreviewBmp) {
-            _state.update { it.copy(message = "Connect an authorized X4 Pro reader first") }
+            _state.update { it.copy(message = "Connect an authorized reader first") }
             return@launch
         }
         val packed = PhoneCastService.latestPacked1Bit.value
@@ -8530,10 +8752,11 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             _state.update { it.copy(message = "Capture a Phone Cast frame first") }
             return@launch
         }
+        val (frameW, frameH) = PhoneCastService.latestPackedDimensions.value
         _state.update { it.copy(remote = it.remote.copy(sendingPhoneCastBmp = true)) }
         try {
             val bmpBytes = withContext(Dispatchers.Default) {
-                PhoneCastFrameProcessor.packed1BitToBmpBytes(packed)
+                PhoneCastFrameProcessor.packed1BitToBmpBytes(packed, width = frameW, height = frameH)
             }
             val label = "Sending Phone Cast BMP"
             val rate = RateMeter()
@@ -8571,9 +8794,10 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             _state.update { it.copy(message = "Enable Screen Capture in Phone Cast first") }
             return
         }
-        val pubKey = _state.value.readerDevicePubKey ?: ble.devicePubKey
+        val s = _state.value
+        val pubKey = s.readerDevicePubKey ?: ble.devicePubKey
         if (pubKey.isNullOrBlank() || !BceEncryptor.isValidRecipientPubKeyHex(pubKey)) {
-            _state.update { it.copy(message = "Connect your X4 Pro once so its BCE1 device key is saved") }
+            _state.update { it.copy(message = "Connect your paired reader once so its BCE1 device key is saved") }
             return
         }
         svc.startBatchCaptureToBce(
@@ -8583,6 +8807,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             maxPages = maxPages,
             paceMs = paceMs,
             useCurtain = useCurtain,
+            targetWidth = s.readerScreenWidth,
+            targetHeight = s.readerScreenHeight,
             onComplete = { result ->
                 remotePageCache.registerLocalBceBook(
                     jobId = result.jobId,

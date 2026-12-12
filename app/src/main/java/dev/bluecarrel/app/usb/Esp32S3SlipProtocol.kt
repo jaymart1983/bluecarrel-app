@@ -41,33 +41,116 @@ data class UsbFlashProgress(
     val kbps: Int = 0,
 )
 
+/** Supported Espressif MCU targets for Android USB-C ROM bootloader flashing. */
+enum class EspChip(
+    /** Canonical lowercase MCU id used in `firmware.json` and BLE `about` (`"esp32s3"`, `"esp32c3"`). */
+    val mcuId: String,
+    /** Human-readable chip name for UI and errors. */
+    val displayName: String,
+    /** 16-bit `chip_id` stored at byte offset 12 of ESP-IDF `0xE9` firmware headers. */
+    val imageChipId: Int,
+    /** `UARTDEV_BUF_NO` ROM address reporting which serial peripheral is active. */
+    val uartDevBufNoAddr: Int,
+    /** Value of `UARTDEV_BUF_NO` when connected over built-in USB-Serial/JTAG. */
+    val uartDevBufNoUsbJtagSerial: Int,
+    val rtcCntlWdtConfig0Reg: Int,
+    val rtcCntlWdtWprotectReg: Int,
+    val rtcCntlSwdConfReg: Int,
+    val rtcCntlSwdWprotectReg: Int,
+    val rtcCntlOption1Reg: Int,
+) {
+    ESP32_S3(
+        mcuId = "esp32s3",
+        displayName = "ESP32-S3",
+        imageChipId = 9,
+        uartDevBufNoAddr = 0x3FCEF14C,
+        uartDevBufNoUsbJtagSerial = 4,
+        rtcCntlWdtConfig0Reg = 0x60008000 + 0x0098,
+        rtcCntlWdtWprotectReg = 0x60008000 + 0x00B0,
+        rtcCntlSwdConfReg = 0x60008000 + 0x00B4,
+        rtcCntlSwdWprotectReg = 0x60008000 + 0x00B8,
+        rtcCntlOption1Reg = 0x6000812C,
+    ),
+    ESP32_C3(
+        mcuId = "esp32c3",
+        displayName = "ESP32-C3",
+        imageChipId = 5,
+        uartDevBufNoAddr = 0x3FCDF064,
+        uartDevBufNoUsbJtagSerial = 3,
+        rtcCntlWdtConfig0Reg = 0x60008000 + 0x0090,
+        rtcCntlWdtWprotectReg = 0x60008000 + 0x00A8,
+        rtcCntlSwdConfReg = 0x60008000 + 0x00AC,
+        rtcCntlSwdWprotectReg = 0x60008000 + 0x00B0,
+        rtcCntlOption1Reg = 0x60008128,
+    );
+
+    companion object {
+        /** Maps the 32-bit ROM `READ_REG(0x40001000)` magic value to a supported [EspChip]. */
+        fun fromRomMagic(magic: Int): EspChip? = when (magic) {
+            Esp32S3SlipProtocol.ESP32_S3_MAGIC -> ESP32_S3
+            Esp32S3SlipProtocol.ESP32_C3_MAGIC_ECO1,
+            Esp32S3SlipProtocol.ESP32_C3_MAGIC_ECO3 -> ESP32_C3
+            else -> null
+        }
+
+        /** Maps an ESP-IDF image header `chip_id` (offset 12, uint16 LE) to a supported [EspChip]. */
+        fun fromImageChipId(chipId: Int): EspChip? = entries.firstOrNull { it.imageChipId == chipId }
+
+        /** Maps a string MCU identifier (`"esp32s3"`, `"esp32-s3"`, `"esp32c3"`, `"esp32-c3"`) to [EspChip]. */
+        fun fromMcuId(raw: String?): EspChip? {
+            val norm = raw?.trim()?.lowercase()?.replace("-", "")?.replace("_", "") ?: return null
+            return when (norm) {
+                "esp32s3" -> ESP32_S3
+                "esp32c3" -> ESP32_C3
+                else -> null
+            }
+        }
+    }
+}
+
 /**
- * Pure-Kotlin ESP32-S3 ROM bootloader flasher speaking Espressif's SLIP protocol.
+ * Pure-Kotlin ESP32-S3 / ESP32-C3 ROM bootloader flasher speaking Espressif's SLIP protocol.
  *
- * Matches upstream `esptool` v4.8.1 (`ESP32S3ROM` without a stub binary):
+ * Matches upstream `esptool` v4.8.1 (`ESP32S3ROM` and `ESP32C3ROM` without a stub binary):
  * - Enters ROM download mode via `USBJTAGSerialReset` DTR/RTS sequence + `SYNC`.
- * - Verifies `CHIP_DETECT_MAGIC_REG_ADDR (0x40001000) == 0x9` (ESP32-S3) before
- *   touching flash so a non-S3 device can never be flashed by mistake.
- * - Disables RTC WDT and enables SWD auto-feed when connected over USB-JTAG/Serial
- *   so the watchdog cannot reset the chip mid-flash.
- * - Attaches SPI flash (`SPI_ATTACH`) and sets 16 MB flash parameters (`SPI_SET_PARAMS`).
+ * - Auto-detects the chip via `CHIP_DETECT_MAGIC_REG_ADDR (0x40001000)`:
+ *   `0x00000009` = ESP32-S3, `0x6921506F` / `0x1B31506F` = ESP32-C3, and verifies
+ *   an optional [expectedChip] before touching flash.
+ * - Disables RTC WDT and enables SWD auto-feed using the detected chip's exact registers
+ *   when connected over USB-JTAG/Serial so the watchdog cannot reset the chip mid-flash.
+ * - Attaches SPI flash (`SPI_ATTACH`) and configures flash parameters (`SPI_SET_PARAMS`).
  * - Flashes each segment compressed (`FLASH_DEFL_BEGIN` / `FLASH_DEFL_DATA`, 1024-byte
  *   ROM blocks, zlib deflate) and verifies the written bytes with `SPI_FLASH_MD5`.
- * - Clears `RTC_CNTL_OPTION1_REG` force-download bit and hard-resets via RTS.
+ * - Clears the chip's `RTC_CNTL_OPTION1_REG` force-download bit and hard-resets via RTS.
  */
 class Esp32S3SlipProtocol(
     private val transport: UsbSerialTransport,
 ) {
-    class FlashException(message: String, cause: Throwable? = null) : IOException(message, cause)
+    open class FlashException(message: String, cause: Throwable? = null) : IOException(message, cause)
+
+    /** Thrown before erasing flash when the attached USB chip does not match the selected firmware's MCU. */
+    class ChipMismatchException(
+        val detected: EspChip,
+        val expected: EspChip,
+        message: String,
+    ) : FlashException(message)
 
     private val rxBuf = ByteArrayOutputStream()
 
-    /** Syncs with the ESP32-S3 ROM bootloader and validates chip identity + watchdogs. */
+    /** Chip identified by `READ_REG(0x40001000)` during [connectAndPrepare]. */
+    var detectedChip: EspChip? = null
+        private set
+
+    /**
+     * Syncs with the ESP32-S3 / ESP32-C3 ROM bootloader, validates chip identity (and optional
+     * [expectedChip]), disables USB-JTAG watchdogs, and configures SPI flash.
+     */
     fun connectAndPrepare(
         flashSizeBytes: Int = DEFAULT_FLASH_SIZE_BYTES,
+        expectedChip: EspChip? = null,
         onStatus: (UsbFlashProgress) -> Unit = {},
-    ) {
-        onStatus(UsbFlashProgress(UsbFlashPhase.CONNECTING, "Entering ESP32-S3 bootloader…"))
+    ): EspChip {
+        onStatus(UsbFlashProgress(UsbFlashPhase.CONNECTING, "Entering ESP32 bootloader…"))
         var synced = false
         for (attempt in 1..2) {
             if (transport.isUsbJtagSerial) {
@@ -87,23 +170,35 @@ class Esp32S3SlipProtocol(
         }
         if (!synced) {
             throw FlashException(
-                "Could not sync with the ESP32-S3 bootloader. Make sure the reader is awake " +
+                "Could not sync with the ESP32 bootloader. Make sure the reader is awake " +
                     "and connected with a USB-C data cable."
             )
         }
 
         onStatus(UsbFlashProgress(UsbFlashPhase.CONNECTING, "Checking chip identity…"))
         val chipMagic = readReg(CHIP_DETECT_MAGIC_REG_ADDR)
-        if (chipMagic != ESP32_S3_MAGIC) {
-            throw FlashException(
-                "Unsupported chip (magic=0x%08X). Only the Xteink X4 Pro (ESP32-S3) is supported."
+        val chip = EspChip.fromRomMagic(chipMagic)
+            ?: throw FlashException(
+                "Unsupported chip (magic=0x%08X). Supported chips: ESP32-S3 and ESP32-C3."
                     .format(chipMagic)
+            )
+        detectedChip = chip
+
+        if (expectedChip != null && chip != expectedChip) {
+            throw ChipMismatchException(
+                detected = chip,
+                expected = expectedChip,
+                message = "Chip mismatch: attached USB reader is ${chip.displayName}, " +
+                    "but the selected firmware is for ${expectedChip.displayName}. " +
+                    "Select a matching reader model and try again.",
             )
         }
 
-        disableWatchdogsIfUsbJtag()
+        onStatus(UsbFlashProgress(UsbFlashPhase.CONNECTING, "Connected to ${chip.displayName}…"))
+        disableWatchdogsIfUsbJtag(chip)
         spiAttach()
         spiSetParams(flashSizeBytes)
+        return chip
     }
 
     /**
@@ -311,22 +406,22 @@ class Esp32S3SlipProtocol(
         checkCommand("write register 0x%08X".format(addr), OP_WRITE_REG, payload)
     }
 
-    internal fun disableWatchdogsIfUsbJtag() {
-        val uartNo = readReg(UARTDEV_BUF_NO) and 0xFF
-        if (uartNo != UARTDEV_BUF_NO_USB_JTAG_SERIAL) return
+    internal fun disableWatchdogsIfUsbJtag(chip: EspChip = detectedChip ?: EspChip.ESP32_S3) {
+        val uartNo = readReg(chip.uartDevBufNoAddr) and 0xFF
+        if (uartNo != chip.uartDevBufNoUsbJtagSerial) return
         // Disable RTC WDT
-        writeReg(RTC_CNTL_WDTWPROTECT_REG, RTC_CNTL_WDT_WKEY)
-        writeReg(RTC_CNTL_WDTCONFIG0_REG, 0)
-        writeReg(RTC_CNTL_WDTWPROTECT_REG, 0)
+        writeReg(chip.rtcCntlWdtWprotectReg, RTC_CNTL_WDT_WKEY)
+        writeReg(chip.rtcCntlWdtConfig0Reg, 0)
+        writeReg(chip.rtcCntlWdtWprotectReg, 0)
         // Enable SWD auto-feed
-        writeReg(RTC_CNTL_SWD_WPROTECT_REG, RTC_CNTL_SWD_WKEY)
-        val swdConf = readReg(RTC_CNTL_SWD_CONF_REG)
-        writeReg(RTC_CNTL_SWD_CONF_REG, swdConf or RTC_CNTL_SWD_AUTO_FEED_EN)
-        writeReg(RTC_CNTL_SWD_WPROTECT_REG, 0)
+        writeReg(chip.rtcCntlSwdWprotectReg, RTC_CNTL_SWD_WKEY)
+        val swdConf = readReg(chip.rtcCntlSwdConfReg)
+        writeReg(chip.rtcCntlSwdConfReg, swdConf or RTC_CNTL_SWD_AUTO_FEED_EN)
+        writeReg(chip.rtcCntlSwdWprotectReg, 0)
     }
 
     internal fun spiAttach() {
-        // ESP32-S3 ROM takes 8 bytes: uint32 hspi_arg (0) + 4 reserved bytes (0).
+        // ESP32-S3 and ESP32-C3 ROM take 8 bytes: uint32 hspi_arg (0) + 4 reserved bytes (0).
         checkCommand("attach SPI flash", OP_SPI_ATTACH, ByteArray(8))
     }
 
@@ -359,9 +454,10 @@ class Esp32S3SlipProtocol(
     }
 
     internal fun hardReset() {
+        val chip = detectedChip ?: EspChip.ESP32_S3
         // Clear force-download boot bit (workaround for arduino-esp32#6762).
         runCatching {
-            writeReg(RTC_CNTL_OPTION1_REG, 0, mask = RTC_CNTL_FORCE_DOWNLOAD_BOOT_MASK)
+            writeReg(chip.rtcCntlOption1Reg, 0, mask = RTC_CNTL_FORCE_DOWNLOAD_BOOT_MASK)
         }
         // Pulse RTS (EN->LOW) to hard-reset out of ROM bootloader into the new firmware.
         transport.setDtrRts(dtr = false, rts = true)
@@ -412,7 +508,8 @@ class Esp32S3SlipProtocol(
         while (true) {
             val remaining = (deadline - System.currentTimeMillis()).toInt()
             if (remaining <= 0) {
-                throw FlashException("Timed out waiting for ESP32-S3 response to op 0x%02X".format(expectedOp))
+                val chipName = detectedChip?.displayName ?: "ESP32"
+                throw FlashException("Timed out waiting for $chipName response to op 0x%02X".format(expectedOp))
             }
             val frame = readSlipFrame(remaining)
             if (frame.size < 8) continue
@@ -426,7 +523,7 @@ class Esp32S3SlipProtocol(
             val payloadEnd = minOf(8 + dataLen, frame.size)
             val payload = frame.copyOfRange(8, payloadEnd)
 
-            // ESP32-S3 ROM appends 4 status bytes [status, error, 0, 0] to every response payload.
+            // ESP32-S3 and ESP32-C3 ROM append 4 status bytes [status, error, 0, 0] to every response payload.
             if (payload.size < ROM_STATUS_BYTES) {
                 throw FlashException("Truncated ROM response for op 0x%02X (${payload.size} bytes)".format(op))
             }
@@ -444,7 +541,8 @@ class Esp32S3SlipProtocol(
             extractSlipFrame()?.let { return it }
             val remaining = (deadline - System.currentTimeMillis()).toInt()
             if (remaining <= 0) {
-                throw FlashException("Timed out reading SLIP frame from ESP32-S3")
+                val chipName = detectedChip?.displayName ?: "ESP32"
+                throw FlashException("Timed out reading SLIP frame from $chipName")
             }
             val chunk = transport.read(maxBytes = 4096, timeoutMs = minOf(remaining, 250))
             if (chunk.isNotEmpty()) {
@@ -521,9 +619,16 @@ class Esp32S3SlipProtocol(
 
         const val CHIP_DETECT_MAGIC_REG_ADDR = 0x40001000
         const val ESP32_S3_MAGIC = 0x00000009
+        const val ESP32_C3_MAGIC_ECO1 = 0x6921506F
+        const val ESP32_C3_MAGIC_ECO3 = 0x1B31506F
 
+        // ESP32-S3 ROM/RTC registers (kept for backwards compatibility with existing callers/tests)
         const val UARTDEV_BUF_NO = 0x3FCEF14C
         const val UARTDEV_BUF_NO_USB_JTAG_SERIAL = 4
+
+        // ESP32-C3 ROM/RTC registers
+        const val ESP32_C3_UARTDEV_BUF_NO = 0x3FCDF064
+        const val ESP32_C3_UARTDEV_BUF_NO_USB_JTAG_SERIAL = 3
 
         const val RTCCNTL_BASE_REG = 0x60008000
         const val RTC_CNTL_WDTCONFIG0_REG = RTCCNTL_BASE_REG + 0x0098
@@ -535,6 +640,12 @@ class Esp32S3SlipProtocol(
         const val RTC_CNTL_SWD_WKEY = 0x8F1D312A.toInt()
         const val RTC_CNTL_OPTION1_REG = 0x6000812C
         const val RTC_CNTL_FORCE_DOWNLOAD_BOOT_MASK = 0x1
+
+        const val ESP32_C3_RTC_CNTL_WDTCONFIG0_REG = RTCCNTL_BASE_REG + 0x0090
+        const val ESP32_C3_RTC_CNTL_WDTWPROTECT_REG = RTCCNTL_BASE_REG + 0x00A8
+        const val ESP32_C3_RTC_CNTL_SWD_CONF_REG = RTCCNTL_BASE_REG + 0x00AC
+        const val ESP32_C3_RTC_CNTL_SWD_WPROTECT_REG = RTCCNTL_BASE_REG + 0x00B0
+        const val ESP32_C3_RTC_CNTL_OPTION1_REG = 0x60008128
 
         const val ROM_FLASH_WRITE_SIZE = 0x400
         const val ROM_STATUS_BYTES = 4

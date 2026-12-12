@@ -348,6 +348,34 @@ class BleClient(private val context: Context) {
             return (0 until arr.length()).mapNotNull { arr.optString(it).trim().ifBlank { null } }.toSet()
         }
 
+        /**
+         * Parses dynamic board & screen geometry (`board`, `screen_width`, `screen_height`, `mcu`)
+         * from a reader's `about` JSON document. Missing or out-of-range fields remain null.
+         */
+        fun parseAboutHardware(about: JSONObject): ReaderHardwareInfo {
+            val board = about.optString("board", "").trim().lowercase()
+                .takeIf { it.matches(ABOUT_BOARD_RE) }
+            val mcu = about.optString("mcu", "").trim().lowercase()
+                .takeIf { it.matches(ABOUT_MCU_RE) }
+            val width = if (about.has("screen_width") && !about.isNull("screen_width")) {
+                about.optInt("screen_width", 0)
+                    .takeIf { it in ReaderHardwareInfo.MIN_SCREEN_DIM..ReaderHardwareInfo.MAX_SCREEN_DIM }
+            } else null
+            val height = if (about.has("screen_height") && !about.isNull("screen_height")) {
+                about.optInt("screen_height", 0)
+                    .takeIf { it in ReaderHardwareInfo.MIN_SCREEN_DIM..ReaderHardwareInfo.MAX_SCREEN_DIM }
+            } else null
+            return ReaderHardwareInfo(
+                board = board,
+                screenWidth = width,
+                screenHeight = height,
+                mcu = mcu,
+            )
+        }
+
+        private val ABOUT_BOARD_RE = Regex("[a-z0-9._-]{1,32}")
+        private val ABOUT_MCU_RE = Regex("[a-z0-9._-]{1,24}")
+
         const val FEATURE_BCE_V1 = "bce_v1"
         const val FEATURE_PAGEBOOK = "pagebook"
 

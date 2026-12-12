@@ -255,6 +255,7 @@ fun RemoteReaderScreen(
                 // 5. Text Sizing, Density (DPI) & Reader Profile Controls
                 TextSizingControlsCard(
                     display = remote.display,
+                    profiles = state.remoteDisplayProfiles,
                     busy = remote.busy,
                     onSmaller = { vm.setRemoteTextSize(action = "smaller") },
                     onLarger = { vm.setRemoteTextSize(action = "larger") },
@@ -424,6 +425,9 @@ private fun PhoneCastLocalSection(
         }
     }
 
+    val targetW = state.readerScreenWidth
+    val targetH = state.readerScreenHeight
+
     // 1. Reading apps installed on this phone
     OutlinedCard(Modifier.fillMaxWidth()) {
         Column(
@@ -433,7 +437,7 @@ private fun PhoneCastLocalSection(
             Text("Local Reading Apps on This Phone", style = MaterialTheme.typography.titleSmall)
             Text(
                 "Cast directly from apps already signed in on your phone. Bluecarrel crops system bars, " +
-                    "aspect-fits cleanly into 480×800, and auto-reopens the app on page turn.",
+                    "aspect-fits cleanly into ${targetW}×${targetH}, and auto-reopens the app on page turn.",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
@@ -557,7 +561,7 @@ private fun PhoneCastLocalSection(
                 Box(
                     modifier = Modifier
                         .heightIn(min = 180.dp, max = 300.dp)
-                        .aspectRatio(480f / 800f)
+                        .aspectRatio((targetW.toFloat() / targetH.toFloat()).coerceIn(0.45f, 1.5f))
                         .clip(RoundedCornerShape(10.dp))
                         .background(EINK_PAPER)
                         .border(1.5.dp, MaterialTheme.colorScheme.outlineVariant, RoundedCornerShape(10.dp)),
@@ -572,7 +576,7 @@ private fun PhoneCastLocalSection(
                         )
                     } else {
                         Text(
-                            "480×800 1-bit preview\nTap Capture Frame",
+                            "${targetW}×${targetH} 1-bit preview\nTap Capture Frame",
                             style = MaterialTheme.typography.bodySmall,
                             textAlign = TextAlign.Center,
                             color = Color.DarkGray,
@@ -1017,6 +1021,7 @@ private fun RemoteQuickActionStrip(
 @Composable
 private fun TextSizingControlsCard(
     display: RemoteDisplayConfig,
+    profiles: List<RemoteDisplayProfile>,
     busy: Boolean,
     onSmaller: () -> Unit,
     onLarger: () -> Unit,
@@ -1116,7 +1121,7 @@ private fun TextSizingControlsCard(
                         .horizontalScroll(rememberScrollState()),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    for (profile in RemoteDisplayProfile.PRESETS) {
+                    for (profile in profiles) {
                         val active = display.width == profile.width && display.height == profile.height
                         FilterChip(
                             selected = active,

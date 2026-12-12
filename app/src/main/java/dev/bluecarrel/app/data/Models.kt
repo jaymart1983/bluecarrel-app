@@ -601,11 +601,276 @@ data class DeviceStatus(
 }
 
 /**
+ * Hardware identity and screen geometry reported by the paired reader's BLE `about` document.
+ *
+ * Persisted in [SettingsStore] so Phone Cast, CarrelCast, and BLE firmware updates keep using
+ * the reader's exact board and display dimensions even while the reader is asleep.
+ */
+data class ReaderHardwareInfo(
+    /** Canonical or firmware-reported board id (e.g. `"x4pro"`, `"x4c"`, `"x4"`, `"papers3"`). */
+    val board: String? = null,
+    /** Display portrait width in pixels (e.g. 480, 540). Null when unknown. */
+    val screenWidth: Int? = null,
+    /** Display portrait height in pixels (e.g. 800, 960). Null when unknown. */
+    val screenHeight: Int? = null,
+    /** MCU family identifier (e.g. `"esp32s3"`, `"esp32c3"`). Null when unknown. */
+    val mcu: String? = null,
+) {
+    /** Effective width in pixels, falling back to `480` when unreported. */
+    val effectiveWidth: Int
+        get() = screenWidth?.takeIf { it in MIN_SCREEN_DIM..MAX_SCREEN_DIM } ?: DEFAULT_SCREEN_WIDTH
+
+    /** Effective height in pixels, falling back to `800` when unreported. */
+    val effectiveHeight: Int
+        get() = screenHeight?.takeIf { it in MIN_SCREEN_DIM..MAX_SCREEN_DIM } ?: DEFAULT_SCREEN_HEIGHT
+
+    /** True when both width and height were explicitly reported within valid bounds. */
+    val hasGeometry: Boolean
+        get() = screenWidth != null && screenHeight != null &&
+            screenWidth in MIN_SCREEN_DIM..MAX_SCREEN_DIM &&
+            screenHeight in MIN_SCREEN_DIM..MAX_SCREEN_DIM
+
+    /** True when at least one hardware field is known. */
+    val isPopulated: Boolean
+        get() = board != null || screenWidth != null || screenHeight != null || mcu != null
+
+    /** Canonical board id (e.g. `"x4"` / `"x3"` -> `"x4_x3"`), or null when unknown. */
+    val canonicalBoard: String?
+        get() = BoardCatalog.canonicalize(board)
+
+    /** Human-readable board display name when [board] is known. */
+    val boardDisplayName: String?
+        get() = BoardCatalog.displayNameFor(board)
+
+    /** Merges non-null fields from [incoming] onto this record. */
+    fun mergeFrom(incoming: ReaderHardwareInfo): ReaderHardwareInfo = ReaderHardwareInfo(
+        board = incoming.board ?: board,
+        screenWidth = incoming.screenWidth ?: screenWidth,
+        screenHeight = incoming.screenHeight ?: screenHeight,
+        mcu = incoming.mcu ?: mcu,
+    )
+
+    companion object {
+        const val DEFAULT_SCREEN_WIDTH = 480
+        const val DEFAULT_SCREEN_HEIGHT = 800
+        const val MIN_SCREEN_DIM = 100
+        const val MAX_SCREEN_DIM = 4096
+    }
+}
+
+/** One reader model entry shown in the USB-C Reader Model Selector. */
+data class ReaderBoardOption(
+    val id: String,
+    val displayName: String,
+    /** Lowercase MCU id: `"esp32s3"` or `"esp32c3"`. */
+    val mcu: String,
+    val defaultWidth: Int = ReaderHardwareInfo.DEFAULT_SCREEN_WIDTH,
+    val defaultHeight: Int = ReaderHardwareInfo.DEFAULT_SCREEN_HEIGHT,
+    val flashSizeBytes: Int = 16 * 1024 * 1024,
+    val aliases: List<String> = emptyList(),
+    /** True when the currently fetched `firmware.json` includes an image for this board. */
+    val firmwareAvailable: Boolean = false,
+    val version: String? = null,
+    val fullFile: String? = null,
+    val fullSha256: String? = null,
+) {
+    val mcuLabel: String
+        get() = when (mcu.lowercase()) {
+            "esp32s3" -> "ESP32-S3"
+            "esp32c3" -> "ESP32-C3"
+            else -> mcu.uppercase()
+        }
+}
+
+/** Built-in Bluecarrel reader board catalog, dynamically enriched from `firmware.json`. */
+object BoardCatalog {
+    const val DEFAULT_BOARD_ID = "x4pro"
+
+    val DEFAULTS: List<ReaderBoardOption> = listOf(
+        ReaderBoardOption(
+            id = "x4pro",
+            displayName = "Xteink X4 Pro",
+            mcu = "esp32s3",
+            defaultWidth = 480,
+            defaultHeight = 800,
+            aliases = listOf("x4pro", "x4-pro"),
+        ),
+        ReaderBoardOption(
+            id = "x4c",
+            displayName = "Xteink X4 Classic",
+            mcu = "esp32s3",
+            defaultWidth = 480,
+            defaultHeight = 800,
+            aliases = listOf("x4c", "x4classic", "x4-classic"),
+        ),
+        ReaderBoardOption(
+            id = "x4_x3",
+            displayName = "Xteink X4 / X3 (ESP32-C3)",
+            mcu = "esp32c3",
+            defaultWidth = 480,
+            defaultHeight = 800,
+            aliases = listOf("x4", "x3", "x4_x3", "x4-x3"),
+        ),
+        ReaderBoardOption(
+            id = "papermono",
+            displayName = "Paper Mono",
+            mcu = "esp32s3",
+            defaultWidth = 480,
+            defaultHeight = 800,
+            aliases = listOf("papermono", "paper-mono"),
+        ),
+        ReaderBoardOption(
+            id = "sticky",
+            displayName = "Seeed Sticky",
+            mcu = "esp32s3",
+            defaultWidth = 480,
+            defaultHeight = 800,
+            aliases = listOf("sticky", "seeed-sticky"),
+        ),
+        ReaderBoardOption(
+            id = "papers3",
+            displayName = "M5Stack PaperS3",
+            mcu = "esp32s3",
+            defaultWidth = 540,
+            defaultHeight = 960,
+            aliases = listOf("papers3", "m5paper", "m5papers3", "m5stack-papers3"),
+        ),
+        ReaderBoardOption(
+            id = "t5s3pro",
+            displayName = "LilyGO T5 S3 Pro",
+            mcu = "esp32s3",
+            defaultWidth = 540,
+            defaultHeight = 960,
+            aliases = listOf("t5s3pro", "lilygo", "t5_s3_pro", "t5-s3-pro"),
+        ),
+    )
+
+    private val BUILTIN_ALIASES: Map<String, String> = buildMap {
+        for (opt in DEFAULTS) {
+            put(opt.id.lowercase(), opt.id)
+            for (alias in opt.aliases) {
+                put(alias.lowercase(), opt.id)
+            }
+        }
+    }
+
+    /** Maps a reported board id or alias (e.g. `"x4"` / `"x3"`) to its canonical board id. */
+    fun canonicalize(raw: String?): String? {
+        val norm = raw?.trim()?.lowercase()?.takeIf { it.isNotEmpty() } ?: return null
+        return BUILTIN_ALIASES[norm] ?: norm
+    }
+
+    /** Human-readable label for a board id or alias. */
+    fun displayNameFor(raw: String?): String? {
+        val canon = canonicalize(raw) ?: return null
+        return DEFAULTS.firstOrNull { it.id == canon }?.displayName ?: canon
+    }
+
+    /** Default MCU (`"esp32s3"` or `"esp32c3"`) for a known board id or alias. */
+    fun defaultMcuFor(raw: String?): String? {
+        val canon = canonicalize(raw) ?: return null
+        return DEFAULTS.firstOrNull { it.id == canon }?.mcu
+    }
+
+    /** Known aliases (including the canonical id) for matching release asset names. */
+    fun aliasesFor(boardId: String): List<String> {
+        val canon = canonicalize(boardId) ?: return emptyList()
+        val opt = DEFAULTS.firstOrNull { it.id == canon }
+        return if (opt != null) (listOf(opt.id) + opt.aliases).distinct() else listOf(canon)
+    }
+
+    /**
+     * Builds the dynamic Reader Model Selector list by merging [DEFAULTS] with any boards
+     * advertised in [manifest]'s `boards` map (plus appending any new unknown boards from it).
+     */
+    fun optionsFromManifest(manifest: FirmwareManifest?): List<ReaderBoardOption> {
+        val manifestBoards = manifest?.boards.orEmpty()
+        val legacyX4Pro = manifest != null && manifestBoards.isEmpty()
+        val consumedKeys = mutableSetOf<String>()
+
+        val merged = DEFAULTS.map { def ->
+            val matchedEntry = manifestBoards[def.id]
+                ?: def.aliases.firstNotNullOfOrNull { alias -> manifestBoards[alias] }
+                ?: manifestBoards.values.firstOrNull { entry ->
+                    entry.aliases.any { a -> a.equals(def.id, ignoreCase = true) || def.aliases.any { da -> da.equals(a, ignoreCase = true) } }
+                }
+            when {
+                matchedEntry != null -> {
+                    consumedKeys += matchedEntry.board
+                    def.copy(
+                        displayName = matchedEntry.name.ifBlank { def.displayName },
+                        mcu = matchedEntry.mcu.ifBlank { def.mcu }.lowercase(),
+                        defaultWidth = matchedEntry.screenWidth ?: def.defaultWidth,
+                        defaultHeight = matchedEntry.screenHeight ?: def.defaultHeight,
+                        flashSizeBytes = matchedEntry.flashSizeBytes ?: def.flashSizeBytes,
+                        aliases = (def.aliases + matchedEntry.aliases).distinct(),
+                        firmwareAvailable = true,
+                        version = matchedEntry.version,
+                        fullFile = matchedEntry.fullFile,
+                        fullSha256 = matchedEntry.fullSha256,
+                    )
+                }
+                legacyX4Pro && def.id == DEFAULT_BOARD_ID -> def.copy(
+                    firmwareAvailable = true,
+                    version = manifest?.version,
+                    fullFile = manifest?.fullFile,
+                    fullSha256 = manifest?.fullSha256,
+                )
+                else -> def
+            }
+        }
+
+        val extras = manifestBoards.values
+            .filter { it.board !in consumedKeys }
+            .map { entry ->
+                ReaderBoardOption(
+                    id = entry.board,
+                    displayName = entry.name.ifBlank { entry.board },
+                    mcu = entry.mcu.ifBlank { "esp32s3" }.lowercase(),
+                    defaultWidth = entry.screenWidth ?: ReaderHardwareInfo.DEFAULT_SCREEN_WIDTH,
+                    defaultHeight = entry.screenHeight ?: ReaderHardwareInfo.DEFAULT_SCREEN_HEIGHT,
+                    flashSizeBytes = entry.flashSizeBytes ?: (16 * 1024 * 1024),
+                    aliases = entry.aliases,
+                    firmwareAvailable = true,
+                    version = entry.version,
+                    fullFile = entry.fullFile,
+                    fullSha256 = entry.fullSha256,
+                )
+            }
+
+        return merged + extras
+    }
+}
+
+/** One board entry inside a multi-board `firmware.json` manifest. */
+data class BoardFirmware(
+    val board: String,
+    val name: String,
+    val mcu: String,
+    val version: String,
+    val file: String,
+    val size: Long,
+    val sha256: String,
+    val signature: String,
+    val fullFile: String? = null,
+    val fullSize: Long? = null,
+    val fullSha256: String? = null,
+    val screenWidth: Int? = null,
+    val screenHeight: Int? = null,
+    val flashSizeBytes: Int? = null,
+    val aliases: List<String> = emptyList(),
+)
+
+/**
  * The newest reader firmware on the update page, from its `firmware.json`.
  *
  * Written by the build host next to the image it describes. [version] is the
  * build stamp the firmware reports through its `about` download, so the two
  * compare directly; stamps are yyyyMMdd.HHmm and so also sort.
+ *
+ * Backward-compatible with both legacy single-board manifests (top-level `x4pro`
+ * fields only) and multi-board manifests carrying a `boards` map + optional
+ * board aliases (e.g. `"x4"` / `"x3"` -> `"x4_x3"`).
  */
 data class FirmwareManifest(
     val version: String,
@@ -614,30 +879,256 @@ data class FirmwareManifest(
     val sha256: String,
     /** DER ECDSA P-256 signature over "X4FW1|version|sha256", lowercase hex. Passed to the reader. */
     val signature: String,
+    /** Board key this resolved manifest describes (defaults to `"x4pro"`). */
+    val board: String = BoardCatalog.DEFAULT_BOARD_ID,
+    /** Optional merged full-flash image filename (`bluecarrel-<board>-<version>-full.bin`) for USB-C flashing. */
+    val fullFile: String? = null,
+    val fullSize: Long? = null,
+    val fullSha256: String? = null,
+    /** All per-board firmware entries when `firmware.json` is multi-board. */
+    val boards: Map<String, BoardFirmware> = emptyMap(),
+    /** Optional top-level alias map (`"x4" -> "x4_x3"`). */
+    val aliases: Map<String, String> = emptyMap(),
+    /** Effective base URL (no trailing slash) from which assets in this manifest should be fetched. */
+    val downloadBaseUrl: String? = null,
 ) {
-    companion object {
-        fun parse(json: String): FirmwareManifest {
-            val j = org.json.JSONObject(json)
-            val signature = j.optString("signature", "").trim().lowercase()
-            require(signature.isNotEmpty()) { "Unsigned firmware" }
-            val m = FirmwareManifest(
-                j.getString("version"),
-                j.getString("file"),
-                j.getLong("size"),
-                j.getString("sha256").lowercase(),
-                signature,
+    /**
+     * Resolves the firmware entry for [requestedBoard] (with alias matching such as
+     * `"x4"` / `"x3"` -> `"x4_x3"`), falling back to top-level fields for `"x4pro"` or
+     * when [requestedBoard] is null/blank.
+     *
+     * Returns null if a non-default board was requested and is not present in this manifest.
+     */
+    fun resolveForBoard(requestedBoard: String?): FirmwareManifest? {
+        val norm = requestedBoard?.trim()?.lowercase()?.takeIf { it.isNotEmpty() }
+        if (boards.isEmpty()) {
+            return if (norm == null || norm == board || norm == BoardCatalog.DEFAULT_BOARD_ID) this else null
+        }
+
+        val key = norm ?: BoardCatalog.DEFAULT_BOARD_ID
+        val entry = findBoardEntry(key)
+        if (entry != null) {
+            return copy(
+                version = entry.version,
+                file = entry.file,
+                size = entry.size,
+                sha256 = entry.sha256,
+                signature = entry.signature,
+                board = entry.board,
+                fullFile = entry.fullFile,
+                fullSize = entry.fullSize,
+                fullSha256 = entry.fullSha256,
             )
+        }
+        return if (norm == null || norm == BoardCatalog.DEFAULT_BOARD_ID) this else null
+    }
+
+    private fun findBoardEntry(normalizedBoard: String): BoardFirmware? {
+        boards[normalizedBoard]?.let { return it }
+        aliases[normalizedBoard]?.let { target -> boards[target]?.let { return it } }
+        boards.values.firstOrNull { b ->
+            b.aliases.any { it.equals(normalizedBoard, ignoreCase = true) }
+        }?.let { return it }
+        val canonical = BoardCatalog.canonicalize(normalizedBoard)
+        if (canonical != null && canonical != normalizedBoard) {
+            boards[canonical]?.let { return it }
+            aliases[canonical]?.let { target -> boards[target]?.let { return it } }
+            boards.values.firstOrNull { b ->
+                b.aliases.any { it.equals(canonical, ignoreCase = true) }
+            }?.let { return it }
+        }
+        // Reverse alias lookup (e.g. requesting "x4_x3" against a manifest keyed as "x4").
+        for (alias in BoardCatalog.aliasesFor(normalizedBoard)) {
+            boards[alias]?.let { return it }
+        }
+        return null
+    }
+
+    companion object {
+        private val VERSION_RE = Regex("\\d{8}\\.\\d{4}")
+        private val BIN_FILE_RE = Regex("[A-Za-z0-9._-]+\\.bin")
+        private val SHA256_RE = Regex("[0-9a-f]{64}")
+        private val HEX_RE = Regex("[0-9a-f]+")
+        private val BOARD_ID_RE = Regex("[a-z0-9._-]{1,32}")
+        private const val MAX_FULL_IMAGE_BYTES = 16L * 1024L * 1024L
+
+        fun parse(json: String, board: String? = null): FirmwareManifest {
+            val j = JSONObject(json)
+            val topVersion = j.optString("version", "").trim()
+
+            val aliasesMap = linkedMapOf<String, String>()
+            j.optJSONObject("aliases")?.let { aliasObj ->
+                for (k in aliasObj.keys()) {
+                    val key = k.trim().lowercase()
+                    val target = aliasObj.optString(k, "").trim().lowercase()
+                    if (key.matches(BOARD_ID_RE) && target.matches(BOARD_ID_RE)) {
+                        aliasesMap[key] = target
+                    }
+                }
+            }
+
+            val boardsMap = linkedMapOf<String, BoardFirmware>()
+            j.optJSONObject("boards")?.let { boardsObj ->
+                for (rawKey in boardsObj.keys()) {
+                    val bKey = rawKey.trim().lowercase()
+                    if (!bKey.matches(BOARD_ID_RE)) continue
+                    val entryObj = boardsObj.optJSONObject(rawKey) ?: continue
+                    val parsed = parseBoardEntry(bKey, entryObj, topVersion)
+                    boardsMap[bKey] = parsed
+                }
+            }
+
+            val hasTopFile = j.optString("file", "").isNotBlank()
+            val baseManifest = if (hasTopFile) {
+                val signature = j.optString("signature", "").trim().lowercase()
+                require(signature.isNotEmpty()) { "Unsigned firmware" }
+                val version = j.getString("version").trim()
+                val file = j.getString("file").trim()
+                val size = j.getLong("size")
+                val sha256 = j.getString("sha256").trim().lowercase()
+                validateCoreFields(version, file, size, sha256, signature)
+                val fullFile = parseOptionalBinFile(j.optString("full_file", ""))
+                val fullSha256 = parseOptionalSha256(j.optString("full_sha256", ""))
+                val fullSize = parseOptionalFullSize(if (j.has("full_size")) j.optLong("full_size", -1L) else -1L)
+                val topBoard = j.optString("board", "").trim().lowercase()
+                    .takeIf { it.matches(BOARD_ID_RE) }
+                    ?: BoardCatalog.DEFAULT_BOARD_ID
+                FirmwareManifest(
+                    version = version,
+                    file = file,
+                    size = size,
+                    sha256 = sha256,
+                    signature = signature,
+                    board = topBoard,
+                    fullFile = fullFile,
+                    fullSize = fullSize,
+                    fullSha256 = fullSha256,
+                    boards = boardsMap,
+                    aliases = aliasesMap,
+                )
+            } else {
+                require(boardsMap.isNotEmpty()) { "malformed firmware.json" }
+                val defaultEntry = boardsMap[BoardCatalog.DEFAULT_BOARD_ID] ?: boardsMap.values.first()
+                FirmwareManifest(
+                    version = defaultEntry.version,
+                    file = defaultEntry.file,
+                    size = defaultEntry.size,
+                    sha256 = defaultEntry.sha256,
+                    signature = defaultEntry.signature,
+                    board = defaultEntry.board,
+                    fullFile = defaultEntry.fullFile,
+                    fullSize = defaultEntry.fullSize,
+                    fullSha256 = defaultEntry.fullSha256,
+                    boards = boardsMap,
+                    aliases = aliasesMap,
+                )
+            }
+
+            return if (board.isNullOrBlank()) {
+                baseManifest
+            } else {
+                baseManifest.resolveForBoard(board)
+                    ?: throw IllegalArgumentException("No firmware for board '$board' in firmware.json")
+            }
+        }
+
+        private fun parseBoardEntry(
+            boardKey: String,
+            o: JSONObject,
+            defaultVersion: String,
+        ): BoardFirmware {
+            val signature = o.optString("signature", "").trim().lowercase()
+            require(signature.isNotEmpty()) { "Unsigned firmware" }
+            val version = o.optString("version", "").trim().ifBlank { defaultVersion }
+            val file = o.getString("file").trim()
+            val size = o.getLong("size")
+            val sha256 = o.getString("sha256").trim().lowercase()
+            validateCoreFields(version, file, size, sha256, signature)
+
+            val fullFile = parseOptionalBinFile(o.optString("full_file", ""))
+            val fullSha256 = parseOptionalSha256(o.optString("full_sha256", ""))
+            val fullSize = parseOptionalFullSize(if (o.has("full_size")) o.optLong("full_size", -1L) else -1L)
+            val screenWidth = if (o.has("screen_width")) {
+                o.optInt("screen_width", 0)
+                    .takeIf { it in ReaderHardwareInfo.MIN_SCREEN_DIM..ReaderHardwareInfo.MAX_SCREEN_DIM }
+            } else null
+            val screenHeight = if (o.has("screen_height")) {
+                o.optInt("screen_height", 0)
+                    .takeIf { it in ReaderHardwareInfo.MIN_SCREEN_DIM..ReaderHardwareInfo.MAX_SCREEN_DIM }
+            } else null
+            val flashSize = if (o.has("flash_size")) {
+                o.optInt("flash_size", 0).takeIf { it in (1 * 1024 * 1024)..(32 * 1024 * 1024) }
+            } else null
+            val aliasList = buildList {
+                val arr = o.optJSONArray("aliases")
+                if (arr != null) {
+                    for (i in 0 until arr.length()) {
+                        val a = arr.optString(i, "").trim().lowercase()
+                        if (a.matches(BOARD_ID_RE)) add(a)
+                    }
+                }
+            }
+            val displayName = o.optString("name", "").trim()
+                .ifBlank { BoardCatalog.displayNameFor(boardKey) ?: boardKey }
+            val mcu = o.optString("mcu", "").trim().lowercase()
+                .ifBlank { BoardCatalog.defaultMcuFor(boardKey) ?: "esp32s3" }
+
+            return BoardFirmware(
+                board = boardKey,
+                name = displayName,
+                mcu = mcu,
+                version = version,
+                file = file,
+                size = size,
+                sha256 = sha256,
+                signature = signature,
+                fullFile = fullFile,
+                fullSize = fullSize,
+                fullSha256 = fullSha256,
+                screenWidth = screenWidth,
+                screenHeight = screenHeight,
+                flashSizeBytes = flashSize,
+                aliases = aliasList,
+            )
+        }
+
+        private fun validateCoreFields(
+            version: String,
+            file: String,
+            size: Long,
+            sha256: String,
+            signature: String,
+        ) {
             require(
-                m.version.matches(Regex("\\d{8}\\.\\d{4}")) &&
-                    m.file.matches(Regex("[A-Za-z0-9._-]+\\.bin")) &&
-                    m.sha256.matches(Regex("[0-9a-f]{64}")) &&
-                    m.size > 0 && m.size <= HttpGuard.FIRMWARE_MAX &&
-                    m.signature.length <= 256 && m.signature.length % 2 == 0 &&
-                    m.signature.matches(Regex("[0-9a-f]+"))
+                version.matches(VERSION_RE) &&
+                    file.matches(BIN_FILE_RE) &&
+                    sha256.matches(SHA256_RE) &&
+                    size > 0 && size <= HttpGuard.FIRMWARE_MAX &&
+                    signature.length <= 256 && signature.length % 2 == 0 &&
+                    signature.matches(HEX_RE)
             ) {
                 "malformed firmware.json"
             }
-            return m
+        }
+
+        private fun parseOptionalBinFile(raw: String): String? {
+            val trimmed = raw.trim()
+            if (trimmed.isEmpty()) return null
+            require(trimmed.matches(BIN_FILE_RE)) { "malformed firmware.json" }
+            return trimmed
+        }
+
+        private fun parseOptionalSha256(raw: String): String? {
+            val trimmed = raw.trim().lowercase()
+            if (trimmed.isEmpty()) return null
+            require(trimmed.matches(SHA256_RE)) { "malformed firmware.json" }
+            return trimmed
+        }
+
+        private fun parseOptionalFullSize(raw: Long): Long? {
+            if (raw < 0L) return null
+            require(raw in 1L..MAX_FULL_IMAGE_BYTES) { "malformed firmware.json" }
+            return raw
         }
     }
 }

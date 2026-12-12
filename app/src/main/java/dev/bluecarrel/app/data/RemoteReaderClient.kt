@@ -44,6 +44,37 @@ data class RemoteDisplayProfile(
         val X4_PRO = RemoteDisplayProfile("x4pro", "X4 Pro 480×800", 480, 800, 220)
         val READER_6 = RemoteDisplayProfile("reader6", "6\" Reader 1072×1448", 1072, 1448, 300)
         val PRESETS = listOf(X4_PRO, READER_6)
+
+        /**
+         * Builds a "Paired Reader" profile automatically sized to the paired reader's
+         * `screen_width × screen_height` (falling back to `480×800` when unknown).
+         */
+        fun forPairedReader(hardware: ReaderHardwareInfo): RemoteDisplayProfile {
+            val w = hardware.effectiveWidth
+            val h = hardware.effectiveHeight
+            val dpi = when {
+                w >= 800 || h >= 1200 -> 300
+                w >= 540 || h >= 960 -> 240
+                else -> 220
+            }
+            return RemoteDisplayProfile(
+                id = "paired",
+                label = "Paired Reader (${w}×${h})",
+                width = w,
+                height = h,
+                dpi = dpi,
+            )
+        }
+
+        /**
+         * Returns the reader profile presets for the CarrelCast UI, putting the dynamic
+         * "Paired Reader" profile first and keeping standard presets with distinct dimensions.
+         */
+        fun presetsFor(hardware: ReaderHardwareInfo): List<RemoteDisplayProfile> {
+            val paired = forPairedReader(hardware)
+            val others = PRESETS.filterNot { it.width == paired.width && it.height == paired.height }
+            return listOf(paired) + others
+        }
     }
 }
 

@@ -33,13 +33,26 @@ data class UsbReaderInfo(
     val isEspressif: Boolean,
     val hasPermission: Boolean,
 ) {
-    /** True when this USB device is a supported ESP32-S3 reader (Xteink X4 Pro). */
+    /** True when this USB device is a supported Espressif reader (ESP32-S3 or ESP32-C3). */
     val isSupported: Boolean
         get() = isEspressif
 
+    /** Best-effort MCU hint parsed from USB product string when explicit (e.g. `"ESP32-C3"`), else null. */
+    val hintedChip: EspChip?
+        get() {
+            val name = productName?.lowercase() ?: return null
+            return when {
+                "esp32-c3" in name || "esp32c3" in name -> EspChip.ESP32_C3
+                "esp32-s3" in name || "esp32s3" in name -> EspChip.ESP32_S3
+                else -> null
+            }
+        }
+
     /** Human-readable supported model name, or null for unsupported USB serial devices. */
     val supportedModelName: String?
-        get() = if (isSupported) "Xteink X4 Pro" else null
+        get() = if (isSupported) {
+            hintedChip?.let { "Espressif Reader (${it.displayName})" } ?: "Espressif Reader (ESP32-S3 / C3)"
+        } else null
 
     val displayTitle: String
         get() = productName?.takeIf { it.isNotBlank() } ?: supportedModelName ?: "USB serial device"
@@ -48,8 +61,8 @@ data class UsbReaderInfo(
         get() = buildString {
             append("%04X:%04X".format(vendorId, productId))
             when {
-                isRomJtagSerial -> append(" · Xteink X4 Pro · bootloader ready")
-                isSupported -> append(" · Xteink X4 Pro (ESP32-S3)")
+                isRomJtagSerial -> append(" · ESP32-S3 / C3 · bootloader ready")
+                isSupported -> append(" · Espressif reader (${hintedChip?.displayName ?: "ESP32-S3 / C3"})")
                 else -> append(" · unsupported device")
             }
         }
@@ -63,10 +76,10 @@ data class UsbReaderInfo(
 }
 
 /**
- * Android USB Host (OTG) CDC-ACM transport for Espressif ESP32-S3 devices.
+ * Android USB Host (OTG) CDC-ACM transport for Espressif ESP32-S3 and ESP32-C3 devices.
  *
  * Supports both:
- * - Native ESP32-S3 USB Serial/JTAG (`0x303A:0x1001`, ROM bootloader & stock X4 Pro)
+ * - Native ESP32-S3 / ESP32-C3 USB Serial/JTAG (`0x303A:0x1001`, ROM bootloader & stock readers)
  * - TinyUSB CDC (`0x303A:*`, e.g. Bluecarrel's running firmware), automatically
  *   performing a 1200-baud touch to reboot into `0x303A:0x1001` ROM download mode.
  */
@@ -215,7 +228,7 @@ class AndroidUsbCdcTransport private constructor(
                 delay(250)
             }
             val target = device ?: throw IOException(
-                "No supported X4 Pro found on USB-C. Keep the reader awake and plugged in."
+                "No supported Espressif reader found on USB-C. Keep the reader awake and plugged in."
             )
             if (!ensurePermission(context, mgr, target)) {
                 throw IOException("USB permission was denied")
@@ -323,7 +336,7 @@ class AndroidUsbCdcTransport private constructor(
 
             var device = pickSupportedDevice(mgr, preferredDeviceName)
                 ?: throw IOException(
-                    "No supported X4 Pro found on USB. Wake the reader and connect it with a USB-C data cable."
+                    "No supported Espressif reader found on USB. Wake the reader and connect it with a USB-C data cable."
                 )
 
             if (!ensurePermission(context, mgr, device)) {
@@ -331,7 +344,7 @@ class AndroidUsbCdcTransport private constructor(
             }
 
             // If running TinyUSB CDC (e.g. Bluecarrel or Arduino-ESP32 firmware), touch 1200 baud
-            // to reboot into the native ESP32-S3 USB-Serial/JTAG ROM bootloader (0x303A:0x1001).
+            // to reboot into the native ESP32-S3 / ESP32-C3 USB-Serial/JTAG ROM bootloader (0x303A:0x1001).
             if (device.vendorId == ESPRESSIF_VID && device.productId != ESP32_S3_USB_JTAG_PID) {
                 onStatus(UsbFlashProgress(UsbFlashPhase.CONNECTING, "Rebooting reader into USB bootloader…"))
                 withContext(Dispatchers.IO) {
@@ -347,7 +360,7 @@ class AndroidUsbCdcTransport private constructor(
                 if (romDev != null) {
                     device = romDev
                     if (!ensurePermission(context, mgr, device)) {
-                        throw IOException("USB permission was denied for the ESP32-S3 bootloader")
+                        throw IOException("USB permission was denied for the ESP32 bootloader")
                     }
                 } else {
                     // Re-check whatever supported device is present (it may already respond to SYNC).

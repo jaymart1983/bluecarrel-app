@@ -95,6 +95,8 @@ data class PhoneCastState(
     val capturePages: Int = 0,
     val captureMaxPages: Int = 0,
     val targetPackage: String = RemoteReaderProtocol.DEFAULT_KINDLE_PACKAGE,
+    val targetWidth: Int = PhoneCastFrameProcessor.TARGET_WIDTH,
+    val targetHeight: Int = PhoneCastFrameProcessor.TARGET_HEIGHT,
     val statusNote: String? = null,
     val error: String? = null,
 )
@@ -394,11 +396,16 @@ class PhoneCastService : Service() {
     // --------------------------------------------------- Frame Capture Core
 
     /**
-     * Captures a single clean `480x800` packed 1-bit frame, temporarily blink-hiding the
-     * OLED curtain (~100ms) when active so the underlying reading app renders cleanly.
+     * Captures a single clean packed 1-bit frame at `[targetWidth] × [targetHeight]`, temporarily
+     * blink-hiding the OLED curtain (~100ms) when active so the underlying reading app renders cleanly.
      */
-    suspend fun captureCleanFrame1Bit(): ByteArray? = captureLock.withLock {
+    suspend fun captureCleanFrame1Bit(
+        targetWidth: Int = _state.value.targetWidth,
+        targetHeight: Int = _state.value.targetHeight,
+    ): ByteArray? = captureLock.withLock {
         val reader = imageReader ?: return@withLock null
+        val outW = targetWidth.coerceIn(100, 4096)
+        val outH = targetHeight.coerceIn(100, 4096)
         val hadCurtain = curtainView != null && !curtainDismissedByUser.get()
         if (hadCurtain) {
             setCurtainVisible(false)
@@ -411,9 +418,12 @@ class PhoneCastService : Service() {
                     src = bitmap,
                     topInsetPx = topInsetPx,
                     bottomInsetPx = bottomInsetPx,
+                    targetWidth = outW,
+                    targetHeight = outH,
                 )
                 _latestPacked1Bit.value = packed
-                _latestPreviewFrame.value = PhoneCastFrameProcessor.packed1BitToBitmap(packed)
+                _latestPackedDimensions.value = outW to outH
+                _latestPreviewFrame.value = PhoneCastFrameProcessor.packed1BitToBitmap(packed, outW, outH)
                 return@withLock packed
             } finally {
                 bitmap.recycle()
@@ -459,19 +469,30 @@ class PhoneCastService : Service() {
 
     /**
      * Auto-reopens [targetPackage] if needed, optionally turns one page forward/backward via
-     * [PhoneCastAccessibilityService], and captures a clean 1-bit `480x800` frame.
+     * [PhoneCastAccessibilityService], and captures a clean 1-bit frame at `[targetWidth] × [targetHeight]`.
      */
     suspend fun turnPageAndCapture(
         targetPackage: String,
         direction: Int = 0, // 0 = capture current, +1 = next page, -1 = previous page
         settleMs: Long = 650L,
         useCurtain: Boolean = _state.value.curtainEnabled,
+        targetWidth: Int = _state.value.targetWidth,
+        targetHeight: Int = _state.value.targetHeight,
     ): ByteArray? {
         if (!_state.value.projectionActive) {
             _state.update { it.copy(error = "Enable Screen Capture first") }
             return null
         }
-        _state.update { it.copy(targetPackage = targetPackage, error = null) }
+        val outW = targetWidth.coerceIn(100, 4096)
+        val outH = targetHeight.coerceIn(100, 4096)
+        _state.update {
+            it.copy(
+                targetPackage = targetPackage,
+                targetWidth = outW,
+                targetHeight = outH,
+                error = null,
+            )
+        }
         ensureTargetAppForeground(targetPackage)
         if (useCurtain && canDrawOverlay() && !curtainDismissedByUser.get()) {
             showCurtainOverlay()
@@ -493,12 +514,12 @@ class PhoneCastService : Service() {
             }
             delay(settleMs.coerceIn(250L, 5_000L))
         }
-        return captureCleanFrame1Bit()
+        return captureCleanFrame1Bit(targetWidth = outW, targetHeight = outH)
     }
 
     /**
      * Captures a multi-page book directly from [targetPackage] on the phone and encrypts all
-     * pages into a device-bound BCE1 `.bce` container for [recipientPubKeyHex].
+     * pages into a device-bound BCE1 `.bce` container for [recipientPubKeyHex] at `[targetWidth] × [targetHeight]`.
      */
     fun startBatchCaptureToBce(
         targetPackage: String,
@@ -507,6 +528,8 @@ class PhoneCastService : Service() {
         maxPages: Int = 200,
         paceMs: Long = 1_200L,
         useCurtain: Boolean = _state.value.curtainEnabled,
+        targetWidth: Int = _state.value.targetWidth,
+        targetHeight: Int = _state.value.targetHeight,
         onComplete: suspend (PhoneCastBceResult) -> Unit,
     ) {
         if (!_state.value.projectionActive) {
@@ -518,13 +541,15 @@ class PhoneCastService : Service() {
             return
         }
         if (!BceEncryptor.isValidRecipientPubKeyHex(recipientPubKeyHex)) {
-            _state.update { it.copy(error = "Connect your X4 Pro once so its BCE1 device key is stored") }
+            _state.update { it.copy(error = "Connect your paired reader once so its BCE1 device key is stored") }
             return
         }
         batchJob?.cancel()
         val safeTitle = title.trim().ifBlank { "Phone Cast Book" }
         val limit = maxPages.coerceIn(1, 2000)
         val pace = paceMs.coerceIn(450L, 10_000L)
+        val outW = targetWidth.coerceIn(100, 4096)
+        val outH = targetHeight.coerceIn(100, 4096)
 
         batchJob = serviceScope.launch {
             val pages = ArrayList<ByteArray>(minOf(limit, 64))
@@ -540,6 +565,8 @@ class PhoneCastService : Service() {
                     capturePages = 0,
                     captureMaxPages = limit,
                     targetPackage = targetPackage,
+                    targetWidth = outW,
+                    targetHeight = outH,
                     error = null,
                     statusNote = "Opening reading app…",
                 )
@@ -559,7 +586,7 @@ class PhoneCastService : Service() {
 
                 while (isActive && pages.size < limit) {
                     ensureTargetAppForeground(targetPackage)
-                    val packed = captureCleanFrame1Bit()
+                    val packed = captureCleanFrame1Bit(targetWidth = outW, targetHeight = outH)
                     if (packed == null) {
                         delay(300L)
                         continue
@@ -575,7 +602,9 @@ class PhoneCastService : Service() {
                         duplicateRun = 0
                         lastDigest = digest
                         if (pages.isEmpty()) {
-                            thumbPng = runCatching { PhoneCastFrameProcessor.packed1BitToPngBytes(packed) }.getOrNull()
+                            thumbPng = runCatching {
+                                PhoneCastFrameProcessor.packed1BitToPngBytes(packed, outW, outH)
+                            }.getOrNull()
                         }
                         pages += packed
                         _state.update {
@@ -609,8 +638,8 @@ class PhoneCastService : Service() {
                         val bceBytes = BceEncryptor.encryptPageBook(
                             recipientPubKeyHex = recipientPubKeyHex,
                             pages = pages,
-                            width = PhoneCastFrameProcessor.TARGET_WIDTH,
-                            height = PhoneCastFrameProcessor.TARGET_HEIGHT,
+                            width = outW,
+                            height = outH,
                             title = safeTitle,
                             author = "",
                             compress = true,
@@ -622,8 +651,8 @@ class PhoneCastService : Service() {
                                 jobId = jobId,
                                 title = safeTitle,
                                 pageCount = pages.size,
-                                width = PhoneCastFrameProcessor.TARGET_WIDTH,
-                                height = PhoneCastFrameProcessor.TARGET_HEIGHT,
+                                width = outW,
+                                height = outH,
                                 bceBytes = bceBytes,
                                 thumbnailPng = thumbPng,
                             )
@@ -631,7 +660,7 @@ class PhoneCastService : Service() {
                         _state.update {
                             it.copy(
                                 capturing = false,
-                                statusNote = "Encrypted ${pages.size} pages into .bce (${bceBytes.size / 1024} KB)",
+                                statusNote = "Encrypted ${pages.size} pages (${outW}×${outH}) into .bce (${bceBytes.size / 1024} KB)",
                             )
                         }
                     }.onFailure { e ->
@@ -742,6 +771,11 @@ class PhoneCastService : Service() {
         private val _latestPacked1Bit = MutableStateFlow<ByteArray?>(null)
         val latestPacked1Bit: StateFlow<ByteArray?> = _latestPacked1Bit.asStateFlow()
 
+        private val _latestPackedDimensions = MutableStateFlow(
+            PhoneCastFrameProcessor.TARGET_WIDTH to PhoneCastFrameProcessor.TARGET_HEIGHT
+        )
+        val latestPackedDimensions: StateFlow<Pair<Int, Int>> = _latestPackedDimensions.asStateFlow()
+
         fun startWithProjection(context: Context, resultCode: Int, data: Intent) {
             val intent = Intent(context, PhoneCastService::class.java).apply {
                 action = ACTION_START_PROJECTION
@@ -767,6 +801,12 @@ class PhoneCastService : Service() {
 
         fun setTargetPackage(pkg: String) {
             _state.update { it.copy(targetPackage = pkg) }
+        }
+
+        fun setTargetDimensions(width: Int, height: Int) {
+            val w = width.coerceIn(100, 4096)
+            val h = height.coerceIn(100, 4096)
+            _state.update { it.copy(targetWidth = w, targetHeight = h) }
         }
     }
 }

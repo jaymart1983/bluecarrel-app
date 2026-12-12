@@ -52,6 +52,8 @@ data class Config(
     val remoteReaderToken: String = "",
     /** Encrypt EPUB uploads into device-bound BCE1 `.bce` containers when the paired reader supports `bce_v1`. */
     val encryptBooksForReader: Boolean = false,
+    /** When [updatesUrl] is blank, also check GitHub pre-release firmware builds (`-test`). */
+    val includeTestFirmware: Boolean = false,
 ) {
     /**
      * The update page in use: [updatesUrl] trimmed, [DEFAULT_UPDATES_URL] when
@@ -66,6 +68,10 @@ data class Config(
                 else -> ""
             }
         }
+
+    /** True when firmware checks should resolve the newest GitHub release (including pre-releases) via API. */
+    val usesGitHubPrereleaseFirmware: Boolean
+        get() = includeTestFirmware && updatesUrl.trim().isEmpty()
 
     /** A usable server: set and https. A saved http:// value counts as not configured. */
     val serverConfigured: Boolean get() = HttpGuard.isHttps(serverUrl)
@@ -164,7 +170,12 @@ class SettingsStore(private val context: Context) {
         val remoteReaderUrl = stringPreferencesKey("remote_reader_url")
         val remoteReaderToken = stringPreferencesKey("remote_reader_token")
         val encryptBooksForReader = booleanPreferencesKey("encrypt_books_for_reader")
+        val includeTestFirmware = booleanPreferencesKey("include_test_firmware")
         val pairedDevicePubKey = stringPreferencesKey("paired_device_pubkey")
+        val pairedReaderBoard = stringPreferencesKey("paired_reader_board")
+        val pairedReaderScreenWidth = intPreferencesKey("paired_reader_screen_width")
+        val pairedReaderScreenHeight = intPreferencesKey("paired_reader_screen_height")
+        val pairedReaderMcu = stringPreferencesKey("paired_reader_mcu")
 
         // Superseded by the three keys above. Read once so an existing install
         // keeps working, then dropped on the next save.
@@ -189,12 +200,13 @@ class SettingsStore(private val context: Context) {
             remoteReaderUrl = p[K.remoteReaderUrl] ?: d.remoteReaderUrl,
             remoteReaderToken = p[K.remoteReaderToken] ?: d.remoteReaderToken,
             encryptBooksForReader = p[K.encryptBooksForReader] ?: d.encryptBooksForReader,
+            includeTestFirmware = p[K.includeTestFirmware] ?: d.includeTestFirmware,
         )
     }
 
     /**
      * Last known uncompressed P-256 `device_pubkey` (130 hex chars) reported by the
-     * paired X4 Pro's `about` document. Persisted so CarrelCast and Phone Cast can
+     * paired reader's `about` document. Persisted so CarrelCast and Phone Cast can
      * encrypt `.bce` books for the reader even while it is asleep.
      */
     val pairedDevicePubKey: Flow<String?> = context.dataStore.data.map { p ->
@@ -207,6 +219,44 @@ class SettingsStore(private val context: Context) {
         val cleaned = pubKeyHex?.trim()?.lowercase()?.takeIf { BceEncryptor.isValidRecipientPubKeyHex(it) }
         context.dataStore.edit { p ->
             if (cleaned == null) p.remove(K.pairedDevicePubKey) else p[K.pairedDevicePubKey] = cleaned
+        }
+    }
+
+    /**
+     * Last known board id, screen geometry (`screen_width × screen_height`), and MCU
+     * reported by the paired reader's `about` document. Persisted so Phone Cast, CarrelCast,
+     * and firmware updates know the reader's exact hardware even while it is asleep.
+     */
+    val pairedReaderHardware: Flow<ReaderHardwareInfo> = context.dataStore.data.map { p ->
+        ReaderHardwareInfo(
+            board = p[K.pairedReaderBoard]?.trim()?.lowercase()?.ifBlank { null },
+            screenWidth = p[K.pairedReaderScreenWidth]
+                ?.takeIf { it in ReaderHardwareInfo.MIN_SCREEN_DIM..ReaderHardwareInfo.MAX_SCREEN_DIM },
+            screenHeight = p[K.pairedReaderScreenHeight]
+                ?.takeIf { it in ReaderHardwareInfo.MIN_SCREEN_DIM..ReaderHardwareInfo.MAX_SCREEN_DIM },
+            mcu = p[K.pairedReaderMcu]?.trim()?.lowercase()?.ifBlank { null },
+        )
+    }
+
+    suspend fun loadPairedReaderHardware(): ReaderHardwareInfo = pairedReaderHardware.first()
+
+    suspend fun setPairedReaderHardware(info: ReaderHardwareInfo?) {
+        context.dataStore.edit { p ->
+            if (info == null || !info.isPopulated) {
+                p.remove(K.pairedReaderBoard)
+                p.remove(K.pairedReaderScreenWidth)
+                p.remove(K.pairedReaderScreenHeight)
+                p.remove(K.pairedReaderMcu)
+            } else {
+                val b = info.board?.trim()?.lowercase()?.takeIf { it.isNotEmpty() }
+                if (b != null) p[K.pairedReaderBoard] = b else p.remove(K.pairedReaderBoard)
+                val w = info.screenWidth?.takeIf { it in ReaderHardwareInfo.MIN_SCREEN_DIM..ReaderHardwareInfo.MAX_SCREEN_DIM }
+                if (w != null) p[K.pairedReaderScreenWidth] = w else p.remove(K.pairedReaderScreenWidth)
+                val h = info.screenHeight?.takeIf { it in ReaderHardwareInfo.MIN_SCREEN_DIM..ReaderHardwareInfo.MAX_SCREEN_DIM }
+                if (h != null) p[K.pairedReaderScreenHeight] = h else p.remove(K.pairedReaderScreenHeight)
+                val m = info.mcu?.trim()?.lowercase()?.takeIf { it.isNotEmpty() }
+                if (m != null) p[K.pairedReaderMcu] = m else p.remove(K.pairedReaderMcu)
+            }
         }
     }
 
@@ -224,6 +274,7 @@ class SettingsStore(private val context: Context) {
             p[K.remoteReaderUrl] = c.remoteReaderBase
             p[K.remoteReaderToken] = c.remoteReaderToken.trim()
             p[K.encryptBooksForReader] = c.encryptBooksForReader
+            p[K.includeTestFirmware] = c.includeTestFirmware
             // The old shape can never be authoritative again; leaving it behind
             // would only invite a future reader to resurrect it.
             p.remove(K.legacyOpdsUrl); p.remove(K.legacyOpdsUser); p.remove(K.legacyOpdsPass)

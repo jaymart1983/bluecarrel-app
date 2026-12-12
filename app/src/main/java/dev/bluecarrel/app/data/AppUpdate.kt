@@ -28,6 +28,13 @@ import java.io.IOException
 const val APP_RELEASES_API =
     "https://api.github.com/repos/jaymart1983/bluecarrel-app/releases?per_page=10"
 
+/**
+ * GitHub Releases API listing for reader firmware (used when the user enables
+ * "Include test firmware releases" and leaves the Update page blank).
+ */
+const val FIRMWARE_RELEASES_API =
+    "https://api.github.com/repos/jaymart1983/bluecarrel-firmware/releases?per_page=10"
+
 /** GitHub's hourly cap for unauthenticated requests (about 60) has been hit. */
 class RateLimited : IOException("Rate limited by GitHub")
 
@@ -212,6 +219,94 @@ data class AppRelease(
                 if (name == apkName && hex.matches(HEX64)) return hex
             }
             return null
+        }
+    }
+}
+
+/**
+ * A GitHub firmware release carrying a `firmware.json` asset, resolved when
+ * [Config.includeTestFirmware] is enabled and [Config.updatesUrl] is blank.
+ */
+data class FirmwareReleaseSource(
+    val tag: String,
+    val isPrerelease: Boolean,
+    /** Exact https `browser_download_url` of the release's `firmware.json` asset. */
+    val manifestUrl: String,
+    /** Directory base URL (no trailing slash) used to download `.bin`, `-full.bin`, and `SHA256SUMS`. */
+    val downloadBaseUrl: String,
+    val publishedAt: String? = null,
+) {
+    companion object {
+        private val STAMP_RE = Regex("(\\d{8}\\.\\d{4})")
+
+        /**
+         * Parses GitHub's `/repos/.../releases?per_page=10` JSON array and returns the newest
+         * non-draft release carrying a `firmware.json` asset over https.
+         *
+         * Compares releases by embedded `yyyyMMdd.HHmm` stamp when both tags carry one,
+         * otherwise by ISO-8601 `published_at` / `created_at` (falling back to GitHub's
+         * newest-first list order).
+         */
+        fun newestFromReleasesJson(
+            json: String,
+            includePrereleases: Boolean = true,
+        ): FirmwareReleaseSource {
+            val arr = JSONArray(json)
+            var best: FirmwareReleaseSource? = null
+            var bestStamp: String? = null
+            var bestTime = ""
+            var sawRelease = false
+            for (i in 0 until arr.length()) {
+                val r = arr.optJSONObject(i) ?: continue
+                if (r.optBoolean("draft", false)) continue
+                val prerelease = r.optBoolean("prerelease", false)
+                if (prerelease && !includePrereleases) continue
+                sawRelease = true
+
+                val tag = r.optString("tag_name", "").trim()
+                val assets = r.optJSONArray("assets") ?: continue
+                var manifestUrl: String? = null
+                for (j in 0 until assets.length()) {
+                    val a = assets.optJSONObject(j) ?: continue
+                    if (a.optString("name", "").trim() == "firmware.json") {
+                        val url = a.optString("browser_download_url", "").trim()
+                        if (HttpGuard.isHttps(url)) {
+                            manifestUrl = url
+                            break
+                        }
+                    }
+                }
+                val resolvedManifestUrl = manifestUrl ?: continue
+                val baseUrl = resolvedManifestUrl.substringBeforeLast('/', "").trimEnd('/')
+                if (!HttpGuard.isHttps(baseUrl)) continue
+
+                val published = r.optString("published_at", "").trim()
+                    .ifEmpty { r.optString("created_at", "").trim() }
+                val stamp = STAMP_RE.find(tag)?.groupValues?.get(1)
+                val candidate = FirmwareReleaseSource(
+                    tag = tag,
+                    isPrerelease = prerelease,
+                    manifestUrl = resolvedManifestUrl,
+                    downloadBaseUrl = baseUrl,
+                    publishedAt = published.ifEmpty { null },
+                )
+
+                val isNewer = when {
+                    best == null -> true
+                    stamp != null && bestStamp != null && stamp != bestStamp -> stamp > bestStamp
+                    published.isNotEmpty() && bestTime.isNotEmpty() && published != bestTime -> published > bestTime
+                    else -> false
+                }
+                if (isNewer) {
+                    best = candidate
+                    bestStamp = stamp
+                    bestTime = published
+                }
+            }
+            return best ?: throw IllegalArgumentException(
+                if (sawRelease) "No published firmware release with firmware.json"
+                else "No published firmware releases"
+            )
         }
     }
 }
