@@ -64,6 +64,7 @@ import dev.bluecarrel.app.UiState
 import dev.bluecarrel.app.data.ApkInstall
 import dev.bluecarrel.app.data.BlePermissions
 import dev.bluecarrel.app.data.BookSourceConfig
+import dev.bluecarrel.app.data.BookSourceType
 import dev.bluecarrel.app.data.DiscoveredReader
 import dev.bluecarrel.app.data.Book
 import dev.bluecarrel.app.data.BookRow
@@ -110,6 +111,8 @@ fun AppScaffold(vm: MainViewModel) {
     val state by vm.state.collectAsStateWithLifecycle()
     // Which app-settings page is open, if any. Null = closed.
     var settingsSection by remember { mutableStateOf<SettingsSection?>(null) }
+    var focusedSourceId by remember { mutableStateOf<String?>(null) }
+    var showCarrelCastAdmin by remember { mutableStateOf(false) }
     var overflowOpen by remember { mutableStateOf(false) }
     var showDeviceSettings by remember { mutableStateOf(false) }
     var showPairing by remember { mutableStateOf(false) }
@@ -262,9 +265,33 @@ fun AppScaffold(vm: MainViewModel) {
                                 )
                                 HorizontalDivider()
                             }
+                            // Configured book sources get dynamic quick entries in More:
+                            // CarrelCast opens the Remote Auth & Admin screen, while all other
+                            // configured sources jump straight to editing that source's settings.
+                            if (state.moreMenuSources.isNotEmpty()) {
+                                for (entry in state.moreMenuSources) {
+                                    DropdownMenuItem(
+                                        text = { Text(entry.label) },
+                                        onClick = {
+                                            overflowOpen = false
+                                            if (entry.type == BookSourceType.CARRELCAST) {
+                                                vm.selectCarrelCastSource(entry.sourceId)
+                                                showCarrelCastAdmin = true
+                                            } else {
+                                                focusedSourceId = entry.sourceId
+                                                settingsSection = SettingsSection.SOURCES
+                                            }
+                                        },
+                                    )
+                                }
+                                HorizontalDivider()
+                            }
                             // Firmware belongs to the READER, so it lives in the pill
                             // with the reader's other controls, not with the app's.
-                            for (sec in SettingsSection.entries.filter { it != SettingsSection.FIRMWARE }) {
+                            // CarrelCast is configured in Book sources and surfaced dynamically above.
+                            for (sec in SettingsSection.entries.filter {
+                                it != SettingsSection.FIRMWARE && it != SettingsSection.REMOTE_READER
+                            }) {
                                 val appNews = sec == SettingsSection.UPDATES &&
                                     (appUpdate != null || state.appUpdateAvailable)
                                 DropdownMenuItem(
@@ -286,7 +313,11 @@ fun AppScaffold(vm: MainViewModel) {
                                             )
                                         }
                                     },
-                                    onClick = { overflowOpen = false; settingsSection = sec },
+                                    onClick = {
+                                        overflowOpen = false
+                                        focusedSourceId = null
+                                        settingsSection = sec
+                                    },
                                 )
                             }
                         }
@@ -322,23 +353,13 @@ fun AppScaffold(vm: MainViewModel) {
             }
 
             // Two surfaces. The Library is the shelf the reader mirrors; the Store
-            // is the whole Calibre library, which is searched rather than listed
-            // -- a large library is not something to scroll on a phone, and is
-            // certainly not something to copy onto a reader.
-            //
-            // The Library reads `state.library`, which the ViewModel builds from
-            // the books directory -- not `state.rows`, which is the Store's
-            // current contents and changes with every search.
-            val visibleTabs = buildList {
-                add(AppTab.LIBRARY)
-                add(AppTab.STORE)
-                if (state.showCarrelCastTab) add(AppTab.CARRELCAST)
-            }
-            val effectiveTab = if (state.tab in visibleTabs) state.tab else AppTab.LIBRARY
+            // browses Calibre (CWA) and all configured book sources (OPDS, Kobo,
+            // Cloud Folders, CarrelCast).
+            val effectiveTab = state.tab
             val shown = if (effectiveTab == AppTab.LIBRARY) state.library else state.rows
 
             Column(Modifier.fillMaxSize()) {
-                TabRow(selectedTabIndex = visibleTabs.indexOf(effectiveTab).coerceAtLeast(0)) {
+                TabRow(selectedTabIndex = if (effectiveTab == AppTab.LIBRARY) 0 else 1) {
                     Tab(
                         selected = effectiveTab == AppTab.LIBRARY,
                         onClick = { vm.setTab(AppTab.LIBRARY) },
@@ -349,22 +370,18 @@ fun AppScaffold(vm: MainViewModel) {
                         onClick = { vm.setTab(AppTab.STORE) },
                         text = { Text("Store") },
                     )
-                    if (state.showCarrelCastTab) {
-                        Tab(
-                            selected = effectiveTab == AppTab.CARRELCAST,
-                            onClick = { vm.setTab(AppTab.CARRELCAST) },
-                            text = { Text("CarrelCast") },
-                        )
-                    }
                 }
 
                 if (effectiveTab == AppTab.STORE) {
                     StoreSourceBar(
                         cwaConfigured = state.config.serverConfigured,
-                        sources = state.bookSources,
+                        sources = state.storeSources,
                         activeSourceId = state.activeStoreSourceId,
                         onSelectSource = { vm.selectStoreSource(it) },
-                        onOpenSources = { settingsSection = SettingsSection.SOURCES },
+                        onOpenSources = {
+                            focusedSourceId = null
+                            settingsSection = SettingsSection.SOURCES
+                        },
                     )
                     if (state.activeStoreSourceId == "cwa") {
                         OutlinedTextField(
@@ -389,11 +406,24 @@ fun AppScaffold(vm: MainViewModel) {
                     }
                 }
 
-            if (effectiveTab == AppTab.CARRELCAST) {
-                RemoteReaderScreen(
+            if (effectiveTab == AppTab.STORE && state.activeStoreCarrelCastSource != null) {
+                val activeCc = state.activeStoreCarrelCastSource!!
+                CarrelCastStorePane(
                     vm = vm,
                     state = state,
-                    onOpenSettings = { settingsSection = SettingsSection.SOURCES },
+                    onOpenCarrelCastAdmin = {
+                        vm.selectCarrelCastSource(activeCc.id)
+                        showCarrelCastAdmin = true
+                    },
+                    onOpenSources = {
+                        if (activeCc.id == UiState.LEGACY_CARRELCAST_SOURCE_ID) {
+                            focusedSourceId = null
+                            settingsSection = SettingsSection.REMOTE_READER
+                        } else {
+                            focusedSourceId = activeCc.id
+                            settingsSection = SettingsSection.SOURCES
+                        }
+                    },
                 )
             } else if (effectiveTab == AppTab.STORE && state.activeStoreSourceId != "cwa") {
                 val cachedNames = remember(state.library) { state.library.map { it.book.filename }.toSet() }
@@ -409,7 +439,10 @@ fun AppScaffold(vm: MainViewModel) {
                     onAddToCwa = { book -> vm.addLocalBookToCwa(book) },
                     onOpdsSignIn = { vm.triggerOpdsSignIn() },
                     onOpdsSignOut = { vm.signOutActiveOpdsSource() },
-                    onOpenSources = { settingsSection = SettingsSection.SOURCES },
+                    onOpenSources = {
+                        focusedSourceId = state.activeStoreSourceId.takeIf { it != "cwa" }
+                        settingsSection = SettingsSection.SOURCES
+                    },
                 )
             } else {
             PullToRefreshBox(
@@ -459,15 +492,44 @@ fun AppScaffold(vm: MainViewModel) {
         }
     }
 
+    if (showCarrelCastAdmin) {
+        CarrelCastAdminModal(
+            vm = vm,
+            state = state,
+            onOpenSettings = {
+                showCarrelCastAdmin = false
+                val activeSrc = state.activeCarrelCastSource
+                if (activeSrc != null) {
+                    focusedSourceId = activeSrc.id
+                    settingsSection = SettingsSection.SOURCES
+                } else {
+                    focusedSourceId = null
+                    settingsSection = SettingsSection.REMOTE_READER
+                }
+            },
+            onDismiss = { showCarrelCastAdmin = false },
+        )
+    }
+
     settingsSection?.let { sec ->
         SettingsSheet(
             section = sec,
+            focusedSourceId = focusedSourceId,
             config = state.config,
             state = state,
-            onDismiss = { if (state.usbFlashProgress == null) settingsSection = null },
-            onSave = { vm.saveConfig(it); settingsSection = null },
+            onDismiss = {
+                if (state.usbFlashProgress == null) {
+                    settingsSection = null
+                    focusedSourceId = null
+                }
+            },
+            onSave = {
+                vm.saveConfig(it)
+                settingsSection = null
+                focusedSourceId = null
+            },
             onForgetPairing = { vm.forgetPairing() },
-            onPair = { settingsSection = null; showPairing = true },
+            onPair = { settingsSection = null; focusedSourceId = null; showPairing = true },
             // The sheet stays open, unlike a firmware send: the file, its last
             // lines and the two things to do with it all appear in this panel,
             // and closing it would send the user back here to find them.
@@ -494,15 +556,19 @@ fun AppScaffold(vm: MainViewModel) {
             onRemoveSource = { vm.removeBookSource(it) },
             onBrowseSource = { id ->
                 settingsSection = null
+                focusedSourceId = null
                 vm.setTab(AppTab.STORE)
                 vm.selectStoreSource(id)
             },
             onOpenCarrelCast = { id ->
                 settingsSection = null
-                vm.openCarrelCastSource(id)
+                focusedSourceId = null
+                vm.selectCarrelCastSource(id)
+                showCarrelCastAdmin = true
             },
             onImportLocalFile = { uri ->
                 settingsSection = null
+                focusedSourceId = null
                 vm.importLocalUri(uri)
             },
             onConnectSafFolder = { uri, label -> vm.connectSafFolder(uri, label) },
@@ -2283,6 +2349,7 @@ enum class SettingsSection(val label: String) {
 @Composable
 private fun SettingsSheet(
     section: SettingsSection,
+    focusedSourceId: String? = null,
     config: Config,
     state: UiState,
     onDismiss: () -> Unit,
@@ -2337,6 +2404,7 @@ private fun SettingsSheet(
                 SettingsSection.SOURCES -> {
                     BookSourcesSettingsContent(
                         state = state,
+                        focusedSourceId = focusedSourceId,
                         onAddSource = onAddSource,
                         onRemoveSource = onRemoveSource,
                         onBrowseSource = onBrowseSource,

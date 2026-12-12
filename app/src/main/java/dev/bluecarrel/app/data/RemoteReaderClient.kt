@@ -78,13 +78,32 @@ data class RemoteDisplayProfile(
     }
 }
 
-/** An Android reading app reported by `GET /api/status`. */
+/** An Android reading app reported by legacy `GET /api/status` servers. */
 data class RemoteAppEntry(
     val id: String,
     val label: String,
     val packageName: String,
     val installed: Boolean,
 )
+
+/** A supported reader site reported by `GET /api/status` (or mapped from legacy `apps`). */
+data class RemoteReaderSite(
+    val id: String,
+    val label: String,
+    val url: String = "",
+    val turnMethod: String = RemoteReaderProtocol.TURN_ARROW_RIGHT,
+) {
+    /** Identifier sent in `{"type":"launch","package":...}` for both Chromium sites and legacy apps. */
+    val launchTarget: String
+        get() {
+            val u = url.trim()
+            val isLegacyPackage = u.isNotEmpty() &&
+                !u.startsWith("http://", ignoreCase = true) &&
+                !u.startsWith("https://", ignoreCase = true) &&
+                '.' in u
+            return if (isLegacyPackage) u else id.trim().ifEmpty { u }
+        }
+}
 
 /** Summary of a capture job on the Remote Reader bridge. */
 data class RemoteCaptureJob(
@@ -126,7 +145,12 @@ data class RemoteHealth(
     val mode: String,
     val display: RemoteDisplayConfig,
     val activeCapture: RemoteCaptureJob?,
-)
+    val browserReady: Boolean = adbConnected,
+    val backend: String? = null,
+) {
+    /** True when either the Chromium browser backend or a legacy ADB target is ready. */
+    val isReady: Boolean get() = browserReady || adbConnected
+}
 
 /** Response from `GET /api/status`. */
 data class RemoteStatus(
@@ -136,9 +160,39 @@ data class RemoteStatus(
     val apps: List<RemoteAppEntry>,
     val activeCapture: RemoteCaptureJob?,
     val jobs: List<RemoteCaptureJob>,
+    val browserReady: Boolean = adbConnected,
+    val backend: String? = null,
+    val currentUrl: String? = null,
+    val pageTitle: String? = null,
+    val sites: List<RemoteReaderSite> = emptyList(),
+) {
+    /** True when either the Chromium browser backend or a legacy ADB target is ready. */
+    val isReady: Boolean get() = browserReady || adbConnected
+}
+
+/** A book entry returned by CarrelCast `GET /api/catalog` or `POST /api/catalog/sync`. */
+data class CarrelCastCatalogBook(
+    val id: String,
+    val site: String,
+    val title: String,
+    val author: String = "",
+    val coverUrl: String? = null,
+    val openUrl: String? = null,
+    val status: String = "available",
+    val jobId: String? = null,
+    val pagesCaptured: Int = 0,
+    val complete: Boolean = false,
+    val encrypted: Boolean = false,
 )
 
-/** Touch, key, text, and app-launch events accepted by WS `/api/stream` and `POST /api/input`. */
+/** Response from CarrelCast `GET /api/catalog` or `POST /api/catalog/sync`. */
+data class CarrelCastCatalogResponse(
+    val books: List<CarrelCastCatalogBook>,
+    val lastSyncedAt: String? = null,
+    val currentSite: String? = null,
+)
+
+/** Touch, key, text, navigation, and launch events accepted by WS `/api/stream` and `POST /api/input`. */
 sealed class RemoteInput {
     abstract fun toJson(): JSONObject
 
@@ -187,11 +241,36 @@ sealed class RemoteInput {
             put("package", packageName)
         }
     }
+
+    data class Navigate(val url: String) : RemoteInput() {
+        override fun toJson(): JSONObject = JSONObject().apply {
+            put("type", "navigate")
+            put("url", url)
+        }
+    }
+
+    data object Reload : RemoteInput() {
+        override fun toJson(): JSONObject = JSONObject().apply {
+            put("type", "reload")
+        }
+    }
+
+    data object Back : RemoteInput() {
+        override fun toJson(): JSONObject = JSONObject().apply {
+            put("type", "back")
+        }
+    }
+
+    data object Forward : RemoteInput() {
+        override fun toJson(): JSONObject = JSONObject().apply {
+            put("type", "forward")
+        }
+    }
 }
 
 /**
  * Pure protocol helpers, coordinate transforms, clamping, URL construction, and JSON
- * parsers for the Unraid Remote Reader bridge. Kept free of Android framework calls
+ * parsers for the CarrelCast server. Kept free of Android framework calls
  * so every rule is unit-testable on the JVM.
  */
 object RemoteReaderProtocol {
@@ -206,18 +285,20 @@ object RemoteReaderProtocol {
     const val KEYCODE_BACK = 4
     const val KEYCODE_VOL_UP = 24
     const val KEYCODE_VOL_DOWN = 25
+    const val KEY_ENTER = 66
+    const val KEY_BACKSPACE = 67
+    const val KEYCODE_ENTER = KEY_ENTER
+    const val KEYCODE_BACKSPACE = KEY_BACKSPACE
 
+    const val TURN_ARROW_RIGHT = "arrow_right"
     const val TURN_TAP_RIGHT = "tap_right"
     const val TURN_VOLUME_DOWN = "volume_down"
+
+    const val BACKEND_CHROMIUM = "chromium"
 
     const val FORMAT_1BIT_ZLIB = "1bit_zlib"
     const val FORMAT_1BIT_RAW = "1bit_raw"
     const val FORMAT_PNG = "png"
-
-    const val DEFAULT_KINDLE_PACKAGE = "com.amazon.kindle"
-    const val DEFAULT_KOBO_PACKAGE = "com.kobobooks.android"
-    const val DEFAULT_LIBBY_PACKAGE = "com.overdrive.mobile.android.libby"
-    const val DEFAULT_AURORA_PACKAGE = "com.aurora.store"
 
     const val RENDER_MODE_TEXT = "text"
     const val RENDER_MODE_DITHER = "dither"
@@ -331,16 +412,78 @@ object RemoteReaderProtocol {
         return parseDisplay(nested ?: root)
     }
 
+    private fun optNonBlankString(obj: JSONObject, key: String): String? {
+        if (!obj.has(key) || obj.isNull(key)) return null
+        return obj.optString(key, "").trim().takeIf { it.isNotEmpty() && !it.equals("null", ignoreCase = true) }
+    }
+
+    /** Normalizes a user-typed URL (adding `https://` when omitted) and verifies it is http(s). */
+    fun normalizeUserUrl(raw: String): String? {
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty()) return null
+        val candidate = if ("://" in trimmed) trimmed else "https://$trimmed"
+        val parsed = candidate.toHttpUrlOrNull() ?: return null
+        if (parsed.scheme != "http" && parsed.scheme != "https") return null
+        return parsed.toString()
+    }
+
+    /** Matches [currentUrl] against server-advertised [sites] by URL prefix or host. */
+    fun matchActiveSite(sites: List<RemoteReaderSite>, currentUrl: String?): RemoteReaderSite? {
+        val cur = currentUrl?.trim()?.lowercase()?.takeIf { it.isNotEmpty() } ?: return null
+        val curHost = runCatching { cur.toHttpUrlOrNull()?.host?.lowercase() }.getOrNull()
+        return sites.firstOrNull { site ->
+            val u = site.url.trim().lowercase().trimEnd('/')
+            u.isNotEmpty() && (u.startsWith("http://") || u.startsWith("https://")) && cur.startsWith(u)
+        } ?: if (!curHost.isNullOrEmpty()) {
+            sites.firstOrNull { site ->
+                val siteHost = runCatching { site.url.trim().toHttpUrlOrNull()?.host?.lowercase() }.getOrNull()
+                !siteHost.isNullOrEmpty() && (
+                    curHost == siteHost ||
+                        curHost.endsWith(".$siteHost") ||
+                        siteHost.endsWith(".$curHost")
+                    )
+            }
+        } else {
+            null
+        }
+    }
+
+    /** Chooses the default capture turn method for the active site and server backend. */
+    fun defaultTurnMethod(backend: String?, activeSite: RemoteReaderSite? = null): String {
+        activeSite?.turnMethod?.trim()?.takeIf { it.isNotEmpty() }?.let { return it }
+        return if (backend.equals(BACKEND_CHROMIUM, ignoreCase = true)) {
+            TURN_ARROW_RIGHT
+        } else {
+            TURN_TAP_RIGHT
+        }
+    }
+
     fun parseApp(obj: JSONObject): RemoteAppEntry? {
-        val pkg = obj.optString("package").trim()
-        val id = obj.optString("id").trim().ifEmpty { pkg }
+        val pkg = optNonBlankString(obj, "package").orEmpty()
+        val id = optNonBlankString(obj, "id") ?: pkg
         if (pkg.isEmpty() && id.isEmpty()) return null
-        val label = obj.optString("label").trim().ifEmpty { id }
+        val label = optNonBlankString(obj, "label") ?: id
         return RemoteAppEntry(
             id = id,
             label = label,
             packageName = pkg,
             installed = obj.optBoolean("installed", false),
+        )
+    }
+
+    fun parseSite(obj: JSONObject): RemoteReaderSite? {
+        val url = optNonBlankString(obj, "url").orEmpty()
+        val pkg = optNonBlankString(obj, "package").orEmpty()
+        val id = optNonBlankString(obj, "id") ?: pkg.ifEmpty { url }
+        if (id.isEmpty() && url.isEmpty()) return null
+        val label = optNonBlankString(obj, "label") ?: id
+        val turnMethod = optNonBlankString(obj, "turnMethod")
+            ?: if (url.isNotEmpty()) TURN_ARROW_RIGHT else TURN_TAP_RIGHT
+        return RemoteReaderSite(
+            id = id,
+            label = label,
+            url = url.ifEmpty { pkg },
+            turnMethod = turnMethod,
         )
     }
 
@@ -350,8 +493,8 @@ object RemoteReaderProtocol {
         if (jobId.isEmpty()) return null
         val status = obj.optString("status", "capturing").trim().ifEmpty { "capturing" }
         val complete = obj.optBoolean("complete", status.equals("complete", ignoreCase = true))
-        val err = obj.optString("error").trim().takeIf { it.isNotEmpty() && it != "null" }
-        val created = obj.optString("createdAt").trim().takeIf { it.isNotEmpty() && it != "null" }
+        val err = optNonBlankString(obj, "error")
+        val created = optNonBlankString(obj, "createdAt")
         return RemoteCaptureJob(
             jobId = jobId,
             title = obj.optString("title").trim().ifEmpty { jobId },
@@ -367,12 +510,17 @@ object RemoteReaderProtocol {
 
     fun parseHealth(json: String): RemoteHealth {
         val root = JSONObject(json)
+        val rawAdb = root.optBoolean("adbConnected", false)
+        val rawBrowser = root.optBoolean("browserReady", false)
+        val ready = rawBrowser || rawAdb
         return RemoteHealth(
             ok = root.optBoolean("ok", true),
-            adbConnected = root.optBoolean("adbConnected", false),
+            adbConnected = ready,
             mode = root.optString("mode", "idle").trim().ifEmpty { "idle" },
             display = parseDisplay(root.optJSONObject("display")),
             activeCapture = parseJob(root.optJSONObject("activeCapture")),
+            browserReady = rawBrowser,
+            backend = optNonBlankString(root, "backend"),
         )
     }
 
@@ -384,19 +532,34 @@ object RemoteReaderProtocol {
                 appsArr.optJSONObject(i)?.let(::parseApp)?.let(::add)
             }
         }
+        val sitesArr = root.optJSONArray("sites")
+        val sourceSitesArr = if (sitesArr != null && sitesArr.length() > 0) sitesArr else appsArr
+        val sites = buildList {
+            for (i in 0 until sourceSitesArr.length()) {
+                sourceSitesArr.optJSONObject(i)?.let(::parseSite)?.let(::add)
+            }
+        }
         val jobsArr = root.optJSONArray("jobs") ?: JSONArray()
         val jobs = buildList {
             for (i in 0 until jobsArr.length()) {
                 parseJob(jobsArr.optJSONObject(i))?.let(::add)
             }
         }
+        val rawAdb = root.optBoolean("adbConnected", false)
+        val rawBrowser = root.optBoolean("browserReady", false)
+        val ready = rawBrowser || rawAdb
         return RemoteStatus(
-            adbConnected = root.optBoolean("adbConnected", false),
+            adbConnected = ready,
             mode = root.optString("mode", "idle").trim().ifEmpty { "idle" },
             display = parseDisplay(root.optJSONObject("display")),
             apps = apps,
             activeCapture = parseJob(root.optJSONObject("activeCapture")),
             jobs = jobs,
+            browserReady = rawBrowser,
+            backend = optNonBlankString(root, "backend"),
+            currentUrl = optNonBlankString(root, "currentUrl"),
+            pageTitle = optNonBlankString(root, "pageTitle"),
+            sites = sites,
         )
     }
 
@@ -446,6 +609,75 @@ object RemoteReaderProtocol {
             pagesCaptured = maxOf(root.optInt("pagesCaptured", 0), pages.size),
             pages = pages,
             error = err,
+        )
+    }
+
+    /** Builds the JSON body for `POST /api/catalog/{bookId}/prepare`. */
+    fun buildPrepareBookPayload(
+        recipientPubKey: String? = null,
+        paceMs: Int = 1500,
+        maxPages: Int = 0,
+        renderMode: String = RENDER_MODE_TEXT,
+        width: Int = 480,
+        height: Int = 800,
+    ): JSONObject = JSONObject().apply {
+        recipientPubKey?.trim()?.lowercase()?.takeIf { BceEncryptor.isValidRecipientPubKeyHex(it) }?.let {
+            put("recipientPubKey", it)
+        }
+        put("paceMs", paceMs.coerceIn(250, 10_000))
+        put("maxPages", maxPages.coerceIn(0, 5000))
+        val rm = renderMode.trim().lowercase()
+            .takeIf { it == RENDER_MODE_TEXT || it == RENDER_MODE_DITHER }
+            ?: RENDER_MODE_TEXT
+        put("renderMode", rm)
+        put("width", width.coerceAtLeast(100))
+        put("height", height.coerceAtLeast(100))
+    }
+
+    fun parseCatalogBook(obj: JSONObject): CarrelCastCatalogBook? {
+        val id = optNonBlankString(obj, "id") ?: return null
+        val status = optNonBlankString(obj, "status") ?: "available"
+        val complete = obj.optBoolean(
+            "complete",
+            status.equals("complete", ignoreCase = true) || status.equals("ready", ignoreCase = true),
+        )
+        return CarrelCastCatalogBook(
+            id = id,
+            site = optNonBlankString(obj, "site") ?: "",
+            title = optNonBlankString(obj, "title") ?: id,
+            author = optNonBlankString(obj, "author") ?: "",
+            coverUrl = optNonBlankString(obj, "coverUrl"),
+            openUrl = optNonBlankString(obj, "openUrl"),
+            status = status,
+            jobId = optNonBlankString(obj, "jobId"),
+            pagesCaptured = obj.optInt("pagesCaptured", 0).coerceAtLeast(0),
+            complete = complete,
+            encrypted = obj.optBoolean("encrypted", false),
+        )
+    }
+
+    fun parseCatalog(json: String): CarrelCastCatalogResponse {
+        val trimmed = json.trim()
+        if (trimmed.startsWith("[")) {
+            val arr = JSONArray(trimmed)
+            val books = buildList {
+                for (i in 0 until arr.length()) {
+                    arr.optJSONObject(i)?.let(::parseCatalogBook)?.let(::add)
+                }
+            }
+            return CarrelCastCatalogResponse(books = books)
+        }
+        val root = JSONObject(trimmed)
+        val arr = root.optJSONArray("books") ?: JSONArray()
+        val books = buildList {
+            for (i in 0 until arr.length()) {
+                arr.optJSONObject(i)?.let(::parseCatalogBook)?.let(::add)
+            }
+        }
+        return CarrelCastCatalogResponse(
+            books = books,
+            lastSyncedAt = optNonBlankString(root, "lastSyncedAt"),
+            currentSite = optNonBlankString(root, "currentSite"),
         )
     }
 }
@@ -734,6 +966,86 @@ class RemoteReaderClient(
             if (resp.code == 404) return@use
             checkOk(resp, "Delete job")
         }
+    }
+
+    suspend fun getCatalog(): CarrelCastCatalogResponse = withContext(Dispatchers.IO) {
+        val req = requestBuilder("/api/catalog").get().build()
+        http.newCall(req).execute().use { resp ->
+            checkOk(resp, "Catalog")
+            RemoteReaderProtocol.parseCatalog(
+                HttpGuard.string(resp, HttpGuard.REMOTE_JSON_MAX, "catalog")
+            )
+        }
+    }
+
+    suspend fun syncCatalog(): CarrelCastCatalogResponse = withContext(Dispatchers.IO) {
+        val req = requestBuilder("/api/catalog/sync")
+            .post(jsonBody(JSONObject()))
+            .build()
+        http.newCall(req).execute().use { resp ->
+            checkOk(resp, "Catalog sync")
+            RemoteReaderProtocol.parseCatalog(
+                HttpGuard.string(resp, HttpGuard.REMOTE_JSON_MAX, "catalog-sync")
+            )
+        }
+    }
+
+    suspend fun prepareCatalogBook(
+        bookId: String,
+        recipientPubKey: String? = null,
+        paceMs: Int = 1500,
+        maxPages: Int = 0,
+        renderMode: String = RemoteReaderProtocol.RENDER_MODE_TEXT,
+        width: Int = 480,
+        height: Int = 800,
+    ): RemoteCaptureJob = withContext(Dispatchers.IO) {
+        val safeId = encodeSegment(bookId)
+        val payload = RemoteReaderProtocol.buildPrepareBookPayload(
+            recipientPubKey = recipientPubKey,
+            paceMs = paceMs,
+            maxPages = maxPages,
+            renderMode = renderMode,
+            width = width,
+            height = height,
+        )
+        val req = requestBuilder("/api/catalog/$safeId/prepare")
+            .post(jsonBody(payload))
+            .build()
+        http.newCall(req).execute().use { resp ->
+            checkOk(resp, "Prepare book")
+            val body = HttpGuard.string(resp, HttpGuard.REMOTE_JSON_MAX, "catalog-prepare")
+            val root = JSONObject(body)
+            RemoteReaderProtocol.parseJob(root.optJSONObject("job") ?: root)
+                ?: throw IOException("Server returned an invalid capture job")
+        }
+    }
+
+    fun resolveUrl(pathOrUrl: String): String {
+        val trimmed = pathOrUrl.trim()
+        if (trimmed.startsWith("http://", ignoreCase = true) || trimmed.startsWith("https://", ignoreCase = true)) {
+            return trimmed
+        }
+        return if (trimmed.startsWith("/")) "$base$trimmed" else "$base/$trimmed"
+    }
+
+    suspend fun fetchCoverBitmap(coverUrl: String): Bitmap? = withContext(Dispatchers.IO) {
+        val resolved = resolveUrl(coverUrl)
+        val req = Request.Builder()
+            .url(resolved)
+            .apply {
+                if (bearer.isNotEmpty() && resolved.startsWith(base, ignoreCase = true)) {
+                    header("Authorization", "Bearer $bearer")
+                }
+            }
+            .get()
+            .build()
+        runCatching {
+            http.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return@use null
+                val bytes = HttpGuard.bytes(resp, HttpGuard.REMOTE_FRAME_MAX, "cover")
+                if (bytes.isEmpty()) null else BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+            }
+        }.getOrNull()
     }
 
     /**

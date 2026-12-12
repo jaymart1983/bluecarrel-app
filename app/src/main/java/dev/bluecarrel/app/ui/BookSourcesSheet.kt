@@ -43,15 +43,14 @@ fun StoreSourceBar(
         horizontalArrangement = Arrangement.spacedBy(8.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        val catalogSources = sources.filter { it.type != BookSourceType.CARRELCAST }
-        if (cwaConfigured || catalogSources.isEmpty()) {
+        if (cwaConfigured || sources.isEmpty()) {
             FilterChip(
                 selected = activeSourceId == "cwa",
                 onClick = { onSelectSource("cwa") },
                 label = { Text(if (cwaConfigured) "Calibre (CWA)" else "Calibre") },
             )
         }
-        for (src in catalogSources) {
+        for (src in sources) {
             FilterChip(
                 selected = activeSourceId == src.id,
                 onClick = { onSelectSource(src.id) },
@@ -290,6 +289,7 @@ fun ExternalStorePane(
 @Composable
 fun BookSourcesSettingsContent(
     state: UiState,
+    focusedSourceId: String? = null,
     onAddSource: (BookSourceConfig) -> Unit,
     onRemoveSource: (String) -> Unit,
     onBrowseSource: (String) -> Unit,
@@ -311,15 +311,35 @@ fun BookSourcesSettingsContent(
         }
     }
 
-    var addType by remember { mutableStateOf(BookSourceType.OPDS) }
-    var name by remember { mutableStateOf("") }
-    var url by remember { mutableStateOf("") }
-    var auth by remember { mutableStateOf(BookSourceAuth.NONE) }
-    var username by remember { mutableStateOf("") }
-    var secret by remember { mutableStateOf("") }
-    var refreshToken by remember { mutableStateOf("") }
-    var clientId by remember { mutableStateOf("") }
-    var folderPath by remember { mutableStateOf("") }
+    var editingSourceId by remember(focusedSourceId) { mutableStateOf(focusedSourceId) }
+    val editingSource = remember(editingSourceId, state.bookSources) {
+        editingSourceId?.let { id -> state.bookSources.firstOrNull { it.id == id } }
+    }
+
+    var addType by remember { mutableStateOf(editingSource?.type ?: BookSourceType.OPDS) }
+    var name by remember { mutableStateOf(editingSource?.name.orEmpty()) }
+    var url by remember { mutableStateOf(editingSource?.url.orEmpty()) }
+    var auth by remember { mutableStateOf(editingSource?.auth ?: BookSourceAuth.NONE) }
+    var username by remember { mutableStateOf(editingSource?.username.orEmpty()) }
+    var secret by remember { mutableStateOf(editingSource?.secret.orEmpty()) }
+    var refreshToken by remember { mutableStateOf(editingSource?.refreshToken.orEmpty()) }
+    var clientId by remember { mutableStateOf(editingSource?.clientId.orEmpty()) }
+    var folderPath by remember { mutableStateOf(editingSource?.folderPath.orEmpty()) }
+
+    LaunchedEffect(editingSource?.id) {
+        val src = editingSource
+        if (src != null) {
+            addType = src.type
+            name = src.name
+            url = src.url
+            auth = src.auth
+            username = src.username
+            secret = src.secret
+            refreshToken = src.refreshToken
+            clientId = src.clientId
+            folderPath = src.folderPath
+        }
+    }
 
     DisposableEffect(addType) {
         onDispose {
@@ -328,112 +348,142 @@ fun BookSourcesSettingsContent(
     }
 
     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-        Text(
-            if (state.config.serverConfigured) {
-                "Calibre-Web Automated is connected as your primary library. Any source added here " +
-                    "can also be browsed, downloaded, or promoted into CWA with \"Add to CWA\"."
-            } else {
-                "Standalone mode active: Bluecarrel automatically enriches metadata from Open Library / " +
-                    "Google Books, writes ASIN/ISBN keys into EPUB files, and tracks kosync reading progress locally " +
-                    "(and in connected cloud folders)."
-            },
-            style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
+        if (editingSource == null) {
+            Text(
+                if (state.config.serverConfigured) {
+                    "Calibre-Web Automated is connected as your primary library. Any source added here " +
+                        "can also be browsed, downloaded, or promoted into CWA with \"Add to CWA\"."
+                } else {
+                    "Standalone mode active: Bluecarrel automatically enriches metadata from Open Library / " +
+                        "Google Books, writes ASIN/ISBN keys into EPUB files, and tracks kosync reading progress locally " +
+                        "(and in connected cloud folders)."
+                },
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
 
-        // Quick local actions (Send-To / Open-With also works from any Android app)
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
-            Button(
-                onClick = { filePicker.launch(arrayOf("*/*")) },
-                modifier = Modifier.weight(1f),
-            ) { Text("Import EPUB / .lcpl") }
-            OutlinedButton(
-                onClick = { folderPicker.launch(null) },
-                modifier = Modifier.weight(1f),
-            ) { Text("Link local folder") }
-        }
+            // Quick local actions (Send-To / Open-With also works from any Android app)
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                Button(
+                    onClick = { filePicker.launch(arrayOf("*/*")) },
+                    modifier = Modifier.weight(1f),
+                ) { Text("Import EPUB / .lcpl") }
+                OutlinedButton(
+                    onClick = { folderPicker.launch(null) },
+                    modifier = Modifier.weight(1f),
+                ) { Text("Link local folder") }
+            }
 
-        // Configured sources list
-        if (state.bookSources.isNotEmpty()) {
-            HorizontalDivider(Modifier.padding(vertical = 4.dp))
-            Text("Connected sources", style = MaterialTheme.typography.titleMedium)
-            for (src in state.bookSources) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                ) {
-                    Column(Modifier.weight(1f)) {
-                        Text(src.name, fontWeight = FontWeight.Medium)
-                        Text(
-                            buildString {
-                                append(src.type.label)
-                                if (src.url.isNotBlank()) append(" · ").append(src.url)
-                                else if (src.folderPath.isNotBlank()) append(" · ").append(src.folderPath.take(40))
-                            },
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                    }
-                    Row {
-                        if (src.type == BookSourceType.CARRELCAST) {
-                            TextButton(onClick = { onOpenCarrelCast(src.id) }) { Text("Open CarrelCast") }
-                        } else {
-                            TextButton(onClick = { onBrowseSource(src.id) }) { Text("Open") }
+            // Configured sources list
+            if (state.bookSources.isNotEmpty()) {
+                HorizontalDivider(Modifier.padding(vertical = 4.dp))
+                Text("Connected sources", style = MaterialTheme.typography.titleMedium)
+                for (src in state.bookSources) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Column(Modifier.weight(1f)) {
+                            Text(src.name, fontWeight = FontWeight.Medium)
+                            Text(
+                                buildString {
+                                    append(src.type.label)
+                                    if (src.url.isNotBlank()) append(" · ").append(src.url)
+                                    else if (src.folderPath.isNotBlank()) append(" · ").append(src.folderPath.take(40))
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
                         }
-                        TextButton(onClick = { onRemoveSource(src.id) }) {
-                            Text("Remove", color = MaterialTheme.colorScheme.error)
+                        Row {
+                            if (src.type == BookSourceType.CARRELCAST) {
+                                TextButton(onClick = { onOpenCarrelCast(src.id) }) { Text("Remote") }
+                            } else {
+                                TextButton(onClick = { onBrowseSource(src.id) }) { Text("Open") }
+                            }
+                            TextButton(onClick = { editingSourceId = src.id }) { Text("Edit") }
+                            TextButton(onClick = { onRemoveSource(src.id) }) {
+                                Text("Remove", color = MaterialTheme.colorScheme.error)
+                            }
                         }
                     }
                 }
             }
+
+            // 1-tap OPDS presets
+            HorizontalDivider(Modifier.padding(vertical = 4.dp))
+            Text("Starter OPDS catalogs (1-tap add)", style = MaterialTheme.typography.titleMedium)
+            Row(
+                modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                for (preset in BookSourceStore.PRESETS) {
+                    val alreadyAdded = state.bookSources.any { it.url == preset.url }
+                    AssistChip(
+                        onClick = { if (!alreadyAdded) onAddSource(preset) },
+                        enabled = !alreadyAdded,
+                        label = { Text(if (alreadyAdded) "${preset.name} ✓" else "+ ${preset.name}") },
+                    )
+                }
+            }
+
+            HorizontalDivider(Modifier.padding(vertical = 4.dp))
         }
 
-        // 1-tap OPDS presets
-        HorizontalDivider(Modifier.padding(vertical = 4.dp))
-        Text("Starter OPDS catalogs (1-tap add)", style = MaterialTheme.typography.titleMedium)
+        // Add or edit source header
         Row(
-            modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
         ) {
-            for (preset in BookSourceStore.PRESETS) {
-                val alreadyAdded = state.bookSources.any { it.url == preset.url }
-                AssistChip(
-                    onClick = { if (!alreadyAdded) onAddSource(preset) },
-                    enabled = !alreadyAdded,
-                    label = { Text(if (alreadyAdded) "${preset.name} ✓" else "+ ${preset.name}") },
-                )
+            Text(
+                if (editingSource != null) "Configure ${editingSource.name}" else "Add custom source",
+                style = MaterialTheme.typography.titleMedium,
+            )
+            if (editingSource != null) {
+                Row {
+                    if (editingSource.type == BookSourceType.CARRELCAST) {
+                        TextButton(onClick = { onOpenCarrelCast(editingSource.id) }) { Text("Remote") }
+                    } else {
+                        TextButton(onClick = { onBrowseSource(editingSource.id) }) { Text("Store") }
+                    }
+                    TextButton(
+                        onClick = {
+                            editingSourceId = null
+                            name = ""; url = ""; username = ""; secret = ""; refreshToken = ""; clientId = ""; folderPath = ""
+                        }
+                    ) { Text("All sources") }
+                }
             }
         }
-
-        // Add custom source form
-        HorizontalDivider(Modifier.padding(vertical = 4.dp))
-        Text("Add custom source", style = MaterialTheme.typography.titleMedium)
-        Row(
-            modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-        ) {
-            listOf(
-                BookSourceType.OPDS,
-                BookSourceType.CARRELCAST,
-                BookSourceType.KOBO,
-                BookSourceType.DROPBOX,
-                BookSourceType.ONEDRIVE,
-                BookSourceType.GOOGLE_DRIVE,
-            ).forEach { t ->
-                FilterChip(
-                    selected = addType == t,
-                    onClick = { addType = t },
-                    label = {
-                        Text(
-                            t.label
-                                .removeSuffix(" folder")
-                                .removeSuffix(" catalog")
-                                .removeSuffix(" server")
-                                .removeSuffix(" library")
-                        )
-                    },
-                )
+        if (editingSource == null) {
+            Row(
+                modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                listOf(
+                    BookSourceType.OPDS,
+                    BookSourceType.CARRELCAST,
+                    BookSourceType.KOBO,
+                    BookSourceType.DROPBOX,
+                    BookSourceType.ONEDRIVE,
+                    BookSourceType.GOOGLE_DRIVE,
+                ).forEach { t ->
+                    FilterChip(
+                        selected = addType == t,
+                        onClick = { addType = t },
+                        label = {
+                            Text(
+                                t.label
+                                    .removeSuffix(" folder")
+                                    .removeSuffix(" catalog")
+                                    .removeSuffix(" server")
+                                    .removeSuffix(" library")
+                            )
+                        },
+                    )
+                }
             }
         }
 
@@ -599,8 +649,8 @@ fun BookSourcesSettingsContent(
                     modifier = Modifier.fillMaxWidth(),
                 )
                 Text(
-                    "Connect a self-hosted CarrelCast server for remote reading streams and device-bound .bce capture. " +
-                        "You can add multiple servers and switch between them in the CarrelCast tab.",
+                    "Connect a self-hosted CarrelCast server to browse your synced library in Store, " +
+                        "sign in remotely from the More menu, and send device-bound .bce books to your reader.",
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -630,30 +680,60 @@ fun BookSourcesSettingsContent(
                     )
                 }
             }
-            BookSourceType.SAF_FOLDER -> Unit
+            BookSourceType.SAF_FOLDER -> {
+                if (editingSource != null) {
+                    Text(
+                        "Linked folder: ${editingSource.folderPath}",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            }
         }
 
         Button(
             onClick = {
-                val (devId, serial) = if (addType == BookSourceType.KOBO) KoboClient.newVirtualIdentity() else ("" to "")
+                val existing = editingSource
+                val (devId, serial) = when {
+                    existing != null -> existing.deviceId to existing.serialNumber
+                    addType == BookSourceType.KOBO -> KoboClient.newVirtualIdentity()
+                    else -> "" to ""
+                }
                 val resolvedAuth = if (addType == BookSourceType.CARRELCAST) {
                     if (secret.isNotBlank()) BookSourceAuth.BEARER else BookSourceAuth.NONE
                 } else auth
-                val cfg = BookSourceConfig(
-                    name = name.trim().ifBlank { addType.label },
-                    type = addType,
-                    url = url.trim().trimEnd('/'),
-                    auth = resolvedAuth,
-                    username = username.trim(),
-                    secret = secret.trim(),
-                    refreshToken = refreshToken.trim(),
-                    clientId = clientId.trim(),
-                    folderPath = folderPath.trim(),
-                    deviceId = devId,
-                    serialNumber = serial,
-                )
+                val cfg = if (existing != null) {
+                    existing.copy(
+                        name = name.trim().ifBlank { addType.label },
+                        url = url.trim().trimEnd('/'),
+                        auth = resolvedAuth,
+                        username = username.trim(),
+                        secret = secret.trim(),
+                        refreshToken = refreshToken.trim(),
+                        clientId = clientId.trim(),
+                        folderPath = folderPath.trim(),
+                        deviceId = devId,
+                        serialNumber = serial,
+                    )
+                } else {
+                    BookSourceConfig(
+                        name = name.trim().ifBlank { addType.label },
+                        type = addType,
+                        url = url.trim().trimEnd('/'),
+                        auth = resolvedAuth,
+                        username = username.trim(),
+                        secret = secret.trim(),
+                        refreshToken = refreshToken.trim(),
+                        clientId = clientId.trim(),
+                        folderPath = folderPath.trim(),
+                        deviceId = devId,
+                        serialNumber = serial,
+                    )
+                }
                 onAddSource(cfg)
-                name = ""; url = ""; username = ""; secret = ""; refreshToken = ""; clientId = ""; folderPath = ""
+                if (existing == null) {
+                    name = ""; url = ""; username = ""; secret = ""; refreshToken = ""; clientId = ""; folderPath = ""
+                }
             },
             enabled = when (addType) {
                 BookSourceType.OPDS -> HttpGuard.isHttps(url)
@@ -661,10 +741,24 @@ fun BookSourcesSettingsContent(
                 BookSourceType.DROPBOX, BookSourceType.ONEDRIVE, BookSourceType.GOOGLE_DRIVE ->
                     secret.isNotBlank() || clientId.isNotBlank()
                 BookSourceType.KOBO -> secret.isNotBlank() || refreshToken.isNotBlank()
-                BookSourceType.SAF_FOLDER -> false
+                BookSourceType.SAF_FOLDER -> editingSource != null && name.isNotBlank()
             },
             modifier = Modifier.fillMaxWidth(),
-        ) { Text("Save ${addType.label}") }
+        ) { Text(if (editingSource != null) "Save changes" else "Save ${addType.label}") }
+
+        if (editingSource != null) {
+            OutlinedButton(
+                onClick = {
+                    val removeId = editingSource.id
+                    editingSourceId = null
+                    name = ""; url = ""; username = ""; secret = ""; refreshToken = ""; clientId = ""; folderPath = ""
+                    onRemoveSource(removeId)
+                },
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Text("Remove ${editingSource.name}", color = MaterialTheme.colorScheme.error)
+            }
+        }
 
         // Readium LCP prototype & EDRLab certification support note
         HorizontalDivider(Modifier.padding(vertical = 4.dp))

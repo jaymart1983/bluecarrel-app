@@ -53,13 +53,11 @@ import java.util.concurrent.TimeUnit
 /**
  * The app's top-level surfaces.
  *
- * STORE is the whole Calibre library, searched rather than listed: a large
- * library is not something to scroll, and it is not something to mirror onto a
- * reader either. LIBRARY is what has been saved offline — the finite set the
- * reader's own library mirrors. CARRELCAST streams and captures pages from a
- * configured self-hosted CarrelCast server (hidden until CarrelCast is configured).
+ * STORE is the whole Calibre library and configured book sources (OPDS, Kobo,
+ * Cloud Folders, CarrelCast). LIBRARY is what has been saved offline — the
+ * finite set the reader's own library mirrors.
  */
-enum class AppTab { LIBRARY, STORE, CARRELCAST }
+enum class AppTab { LIBRARY, STORE }
 
 /** A transfer in flight, for the progress bar. BLE is slow enough to need one. */
 data class TransferProgress(
@@ -577,13 +575,55 @@ data class UiState(
     val carrelCastSources: List<BookSourceConfig>
         get() = bookSources.filter { it.type == BookSourceType.CARRELCAST && HttpGuard.isRemoteReaderUrl(it.url) }
 
+    /** All external sources shown in StoreSourceBar (including configured CarrelCast servers). */
+    val storeSources: List<BookSourceConfig>
+        get() = buildList {
+            addAll(bookSources)
+            if (none { it.type == BookSourceType.CARRELCAST } && HttpGuard.isRemoteReaderUrl(config.remoteReaderBase)) {
+                add(
+                    BookSourceConfig(
+                        id = LEGACY_CARRELCAST_SOURCE_ID,
+                        name = "CarrelCast",
+                        type = BookSourceType.CARRELCAST,
+                        url = config.remoteReaderBase,
+                        auth = if (config.remoteReaderToken.isNotBlank()) BookSourceAuth.BEARER else BookSourceAuth.NONE,
+                        secret = config.remoteReaderToken.trim(),
+                    )
+                )
+            }
+        }
+
+    /** Currently selected CarrelCast source in the Store tab, or null if CWA or another source is active. */
+    val activeStoreCarrelCastSource: BookSourceConfig?
+        get() = storeSources.firstOrNull { it.id == activeStoreSourceId && it.type == BookSourceType.CARRELCAST }
+
     /**
-     * True when the CarrelCast tab should appear in top-level navigation:
-     * at least one [BookSourceType.CARRELCAST] source exists in [bookSources] OR
-     * legacy [Config.remoteReaderUrl] is non-blank.
+     * Dynamic entries surfaced in the top-bar `More` overflow menu for configured sources.
+     * Hidden when no sources are configured; CarrelCast opens the Remote Auth & Admin screen,
+     * while all other sources jump directly to configure that source's settings.
      */
-    val showCarrelCastTab: Boolean
-        get() = bookSources.any { it.type == BookSourceType.CARRELCAST } || config.remoteReaderUrl.isNotBlank()
+    val moreMenuSources: List<MoreMenuSourceEntry>
+        get() = buildList {
+            for (src in bookSources) {
+                add(
+                    MoreMenuSourceEntry(
+                        sourceId = src.id,
+                        label = src.name.ifBlank { src.type.label },
+                        type = src.type,
+                    )
+                )
+            }
+            if (none { it.type == BookSourceType.CARRELCAST } && config.remoteReaderUrl.isNotBlank()) {
+                add(
+                    MoreMenuSourceEntry(
+                        sourceId = LEGACY_CARRELCAST_SOURCE_ID,
+                        label = "CarrelCast",
+                        type = BookSourceType.CARRELCAST,
+                        isLegacyCarrelCast = true,
+                    )
+                )
+            }
+        }
 
     /** Currently selected CarrelCast server source, or the first configured one. */
     val activeCarrelCastSource: BookSourceConfig?
@@ -626,7 +666,19 @@ data class UiState(
      * pairing is not permanent until then.
      */
     val awaitingSaveHostPrompt: Boolean get() = device?.state == "save_host_prompt"
+
+    companion object {
+        const val LEGACY_CARRELCAST_SOURCE_ID = "__legacy_carrelcast__"
+    }
 }
+
+/** A dynamic configured-source shortcut rendered inside the top-bar `More` overflow menu. */
+data class MoreMenuSourceEntry(
+    val sourceId: String,
+    val label: String,
+    val type: BookSourceType,
+    val isLegacyCarrelCast: Boolean = false,
+)
 
 /** Connection state of the interactive Remote Reader frame stream. */
 enum class RemoteStreamState {
@@ -652,15 +704,47 @@ data class RemoteReaderUiState(
     val streamError: String? = null,
     val preview1Bit: Boolean = false,
     val adbConnected: Boolean = false,
+    val browserReady: Boolean = false,
+    val backend: String? = null,
+    val currentUrl: String? = null,
+    val pageTitle: String? = null,
     val serverMode: String = "idle",
     val display: RemoteDisplayConfig = RemoteDisplayConfig(),
+    val sites: List<RemoteReaderSite> = emptyList(),
     val apps: List<RemoteAppEntry> = emptyList(),
+    val activeSiteId: String? = null,
     val activeCaptureJobId: String? = null,
     val jobs: List<RemoteCachedJobState> = emptyList(),
     val busy: Boolean = false,
     val sendingPreviewBmp: Boolean = false,
     val connectionTest: RemoteConnectionTest = RemoteConnectionTest(),
+    val catalogBooks: List<CarrelCastCatalogBook> = emptyList(),
+    val catalogLastSyncedAt: String? = null,
+    val catalogCurrentSite: String? = null,
+    val catalogLoading: Boolean = false,
+    val catalogSyncing: Boolean = false,
+    val catalogError: String? = null,
+    val preparingBookIds: Set<String> = emptySet(),
 ) {
+    /** True when either the Chromium browser backend or a legacy ADB target is ready. */
+    val isBackendReady: Boolean get() = browserReady || adbConnected
+
+    /** True when the CarrelCast server is running the Chromium web-reader backend. */
+    val isChromiumBackend: Boolean
+        get() = backend.equals(RemoteReaderProtocol.BACKEND_CHROMIUM, ignoreCase = true) || browserReady
+
+    /** Currently active reader site inferred from [currentUrl] or the last selected site. */
+    val activeSite: RemoteReaderSite?
+        get() = RemoteReaderProtocol.matchActiveSite(sites, currentUrl)
+            ?: activeSiteId?.let { id -> sites.firstOrNull { it.id == id } }
+
+    /** Default page-turn method for new captures based on the active site and backend. */
+    val defaultTurnMethod: String
+        get() = RemoteReaderProtocol.defaultTurnMethod(
+            backend = if (isChromiumBackend) RemoteReaderProtocol.BACKEND_CHROMIUM else backend,
+            activeSite = activeSite,
+        )
+
     /** The active capture job, or the most recently active pulling job. */
     val activeJob: RemoteCachedJobState?
         get() = activeCaptureJobId?.let { id -> jobs.firstOrNull { it.jobId == id } }
@@ -1412,6 +1496,9 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         // books and the reader, and GitHub's hourly allowance is small enough that
         // a habit of pulling would spend it.
         if (System.currentTimeMillis() - lastAppCheckAt >= APP_CHECK_MS) checkAppUpdate(quiet = true)
+        if (s.tab == AppTab.STORE && s.activeStoreCarrelCastSource != null) {
+            syncCarrelCastCatalog()
+        }
         return refreshEverything()
     }
 
@@ -1445,8 +1532,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         settings.save(c)
         _state.update { s ->
             val updated = s.copy(config = c, message = "Settings saved")
-            if (updated.tab == AppTab.CARRELCAST && !updated.showCarrelCastTab) {
-                updated.copy(tab = AppTab.LIBRARY)
+            if (updated.activeStoreSourceId == UiState.LEGACY_CARRELCAST_SOURCE_ID && !updated.effectiveRemoteReaderConfigured) {
+                updated.copy(activeStoreSourceId = "cwa")
             } else {
                 updated
             }
@@ -1459,9 +1546,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             if (!_state.value.effectiveRemoteReaderConfigured) {
                 stopRemoteStream(pausedForCapture = false)
                 _remoteFrame.value = null
-            } else if (_state.value.tab == AppTab.CARRELCAST) {
-                refreshRemoteStatus(silent = true)
-                startRemoteStream()
+            } else if (_state.value.activeStoreCarrelCastSource != null) {
+                loadCarrelCastCatalog(sync = false)
             }
         }
         if (prev.base != c.base || prev.username != c.username || prev.password != c.password || c.serverConfigured) {
@@ -2894,9 +2980,9 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun setTab(tab: AppTab) {
-        _state.update { s ->
-            val resolved = if (tab == AppTab.CARRELCAST && !s.showCarrelCastTab) AppTab.LIBRARY else tab
-            s.copy(tab = resolved)
+        _state.update { s -> s.copy(tab = tab) }
+        if (tab == AppTab.STORE && _state.value.activeStoreCarrelCastSource != null && _state.value.remote.catalogBooks.isEmpty()) {
+            loadCarrelCastCatalog(sync = false)
         }
     }
 
@@ -7210,8 +7296,14 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         val updated = withContext(Dispatchers.IO) { bookSourceStore.upsert(config) }
         if (config.type == BookSourceType.CARRELCAST) {
             _state.update { s ->
+                val nextStoreActive = if (!s.config.serverConfigured && s.activeStoreSourceId == "cwa") {
+                    config.id
+                } else {
+                    s.activeStoreSourceId
+                }
                 s.copy(
                     bookSources = updated,
+                    activeStoreSourceId = nextStoreActive,
                     remote = s.remote.copy(activeCarrelCastSourceId = config.id),
                     message = "Saved CarrelCast server \"${config.name}\"",
                 )
@@ -7226,9 +7318,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 settings.save(mirrored)
                 _state.update { it.copy(config = mirrored) }
             }
-            if (_state.value.tab == AppTab.CARRELCAST) {
-                refreshRemoteStatus(silent = true)
-                startRemoteStream()
+            if (_state.value.activeStoreSourceId == config.id) {
+                loadCarrelCastCatalog(sync = false)
             }
             return@launch
         }
@@ -7248,7 +7339,6 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     fun removeBookSource(sourceId: String) = viewModelScope.launch {
         val removed = _state.value.bookSources.firstOrNull { it.id == sourceId }
         val updated = withContext(Dispatchers.IO) { bookSourceStore.remove(sourceId) }
-        val catalogSources = updated.filter { it.type != BookSourceType.CARRELCAST }
         val remainingCarrelCast = updated.filter { it.type == BookSourceType.CARRELCAST }
         val curCfg = _state.value.config
         val clearedMirroredConfig = if (
@@ -7264,61 +7354,67 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         }
         _state.update { s ->
             val nextActive = if (s.activeStoreSourceId == sourceId) {
-                if (s.config.serverConfigured || catalogSources.isEmpty()) "cwa" else catalogSources.first().id
+                if (s.config.serverConfigured || updated.isEmpty()) "cwa" else updated.first().id
             } else s.activeStoreSourceId
             val nextCarrelId = if (s.remote.activeCarrelCastSourceId == sourceId) {
                 remainingCarrelCast.firstOrNull()?.id
             } else s.remote.activeCarrelCastSourceId
-            val nextState = s.copy(
+            s.copy(
                 config = clearedMirroredConfig,
                 bookSources = updated,
                 activeStoreSourceId = nextActive,
-                remote = s.remote.copy(activeCarrelCastSourceId = nextCarrelId),
+                remote = s.remote.copy(
+                    activeCarrelCastSourceId = nextCarrelId,
+                    catalogBooks = if (s.remote.activeCarrelCastSourceId == sourceId) emptyList() else s.remote.catalogBooks,
+                    catalogError = if (s.remote.activeCarrelCastSourceId == sourceId) null else s.remote.catalogError,
+                ),
                 externalBooks = if (s.activeStoreSourceId == sourceId) emptyList() else s.externalBooks,
                 externalNav = if (s.activeStoreSourceId == sourceId) emptyList() else s.externalNav,
                 externalNavStack = if (s.activeStoreSourceId == sourceId) emptyList() else s.externalNavStack,
                 message = "Removed book source",
             )
-            if (nextState.tab == AppTab.CARRELCAST && !nextState.showCarrelCastTab) {
-                nextState.copy(tab = AppTab.LIBRARY)
-            } else {
-                nextState
-            }
         }
-        if (removed?.type == BookSourceType.CARRELCAST) {
-            if (!_state.value.effectiveRemoteReaderConfigured) {
-                stopRemoteStream(pausedForCapture = false)
-                _remoteFrame.value = null
-            } else if (_state.value.tab == AppTab.CARRELCAST) {
-                refreshRemoteStatus(silent = true)
-                startRemoteStream()
-            }
+        if (removed?.type == BookSourceType.CARRELCAST && !_state.value.effectiveRemoteReaderConfigured) {
+            stopRemoteStream(pausedForCapture = false)
+            _remoteFrame.value = null
         } else if (_state.value.activeStoreSourceId != "cwa") {
             browseExternalSource()
         }
     }
 
-    fun selectCarrelCastSource(sourceId: String) {
+    fun selectCarrelCastSource(sourceId: String, reloadCatalog: Boolean = false) {
+        if (sourceId == UiState.LEGACY_CARRELCAST_SOURCE_ID) {
+            if (reloadCatalog) loadCarrelCastCatalog(sync = false)
+            return
+        }
         val target = _state.value.bookSources.firstOrNull {
             it.id == sourceId && it.type == BookSourceType.CARRELCAST
         } ?: return
-        _state.update { s ->
-            s.copy(
-                remote = s.remote.copy(
-                    activeCarrelCastSourceId = target.id,
-                    streamError = null,
+        val changed = _state.value.remote.activeCarrelCastSourceId != target.id
+        if (changed) {
+            _state.update { s ->
+                s.copy(
+                    remote = s.remote.copy(
+                        activeCarrelCastSourceId = target.id,
+                        streamError = null,
+                        browserReady = false,
+                        backend = null,
+                        currentUrl = null,
+                        pageTitle = null,
+                        sites = emptyList(),
+                        apps = emptyList(),
+                        activeSiteId = null,
+                        catalogBooks = emptyList(),
+                        catalogLastSyncedAt = null,
+                        catalogCurrentSite = null,
+                        catalogError = null,
+                    )
                 )
-            )
+            }
         }
-        if (_state.value.tab == AppTab.CARRELCAST) {
-            refreshRemoteStatus(silent = true)
-            startRemoteStream()
+        if (reloadCatalog) {
+            loadCarrelCastCatalog(sync = false)
         }
-    }
-
-    fun openCarrelCastSource(sourceId: String) {
-        selectCarrelCastSource(sourceId)
-        setTab(AppTab.CARRELCAST)
     }
 
     private fun opdsClientFor(src: BookSourceConfig): GenericOpdsClient = GenericOpdsClient(
@@ -7336,9 +7432,11 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     )
 
     fun selectStoreSource(sourceId: String) {
-        val chosen = _state.value.bookSources.firstOrNull { it.id == sourceId }
+        val chosen = _state.value.storeSources.firstOrNull { it.id == sourceId }
         if (chosen?.type == BookSourceType.CARRELCAST) {
-            openCarrelCastSource(sourceId)
+            val alreadySelected = _state.value.activeStoreSourceId == sourceId
+            _state.update { it.copy(activeStoreSourceId = sourceId) }
+            selectCarrelCastSource(sourceId, reloadCatalog = !alreadySelected || _state.value.remote.catalogBooks.isEmpty())
             return
         }
         if (_state.value.activeStoreSourceId == sourceId && sourceId != "cwa" && _state.value.externalBooks.isNotEmpty()) return
@@ -7364,9 +7462,9 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     fun browseExternalSource(navUrl: String? = null, pushBreadcrumb: Boolean = false) = viewModelScope.launch {
         val srcId = _state.value.activeStoreSourceId
-        val src = _state.value.bookSources.firstOrNull { it.id == srcId } ?: return@launch
+        val src = _state.value.storeSources.firstOrNull { it.id == srcId } ?: return@launch
         if (src.type == BookSourceType.CARRELCAST) {
-            openCarrelCastSource(src.id)
+            selectCarrelCastSource(src.id, reloadCatalog = true)
             return@launch
         }
         _state.update { it.copy(externalLoading = true, externalError = null) }
@@ -8374,12 +8472,19 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         val res = runCatching { RemoteReaderClient(http, trimmed, token).health() }
         res.fold(
             onSuccess = { h ->
-                val adb = if (h.adbConnected) "ADB connected" else "ADB offline"
-                val detail = "Connected · $adb · ${h.display.width}×${h.display.height} @ ${h.display.dpi} dpi (${h.mode})"
+                val isChromium = h.backend.equals(RemoteReaderProtocol.BACKEND_CHROMIUM, ignoreCase = true) || h.browserReady
+                val statusLabel = if (isChromium) {
+                    if (h.isReady) "Browser ready" else "Browser offline"
+                } else {
+                    if (h.isReady) "ADB connected" else "ADB offline"
+                }
+                val detail = "Connected · $statusLabel · ${h.display.width}×${h.display.height} @ ${h.display.dpi} dpi (${h.mode})"
                 _state.update { s ->
                     s.copy(
                         remote = s.remote.copy(
                             adbConnected = h.adbConnected,
+                            browserReady = h.browserReady,
+                            backend = h.backend ?: s.remote.backend,
                             serverMode = h.mode,
                             display = h.display,
                             connectionTest = RemoteConnectionTest(testing = false, ok = h.ok, detail = detail),
@@ -8424,13 +8529,20 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 }
                 remotePageCache.mergeServerJobs(mergedJobs)
                 val activeId = st.activeCapture?.jobId
+                val matchedSite = RemoteReaderProtocol.matchActiveSite(st.sites, st.currentUrl)
                 _state.update { s ->
                     s.copy(
                         remote = s.remote.copy(
                             adbConnected = st.adbConnected,
+                            browserReady = st.browserReady,
+                            backend = st.backend,
+                            currentUrl = st.currentUrl,
+                            pageTitle = st.pageTitle,
                             serverMode = st.mode,
                             display = st.display,
+                            sites = st.sites,
                             apps = st.apps,
+                            activeSiteId = matchedSite?.id ?: s.remote.activeSiteId,
                             activeCaptureJobId = activeId ?: s.remote.activeCaptureJobId,
                             busy = false,
                             streamError = if (s.remote.streamState == RemoteStreamState.ERROR) null else s.remote.streamError,
@@ -8606,19 +8718,62 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     fun sendRemoteInput(input: RemoteInput) = viewModelScope.launch {
         val sentOverWs = synchronized(remoteStreamLock) { remoteStreamSession?.sendInput(input) == true }
-        if (sentOverWs) return@launch
-        val client = remoteClientOrNull() ?: return@launch
-        val res = runCatching { client.sendInput(input) }
-        res.onFailure { e ->
-            _state.update { s -> s.copy(message = "Input failed: ${e.message}") }
+        if (!sentOverWs) {
+            val client = remoteClientOrNull() ?: return@launch
+            val res = runCatching { client.sendInput(input) }
+            res.onFailure { e ->
+                _state.update { s -> s.copy(message = "Input failed: ${e.message}") }
+            }
+            // If we are in HTTP fallback mode, pull an updated frame right after input.
+            if (_state.value.remote.streamState == RemoteStreamState.HTTP_FALLBACK) {
+                delay(250L)
+                runCatching { client.fetchFrameBitmap(_state.value.remote.preview1Bit) }
+                    .getOrNull()
+                    ?.let { _remoteFrame.value = it }
+            }
         }
-        // If we are in HTTP fallback mode, pull an updated frame right after input.
-        if (_state.value.remote.streamState == RemoteStreamState.HTTP_FALLBACK) {
-            delay(250L)
-            runCatching { client.fetchFrameBitmap(_state.value.remote.preview1Bit) }
-                .getOrNull()
-                ?.let { _remoteFrame.value = it }
+        if (input is RemoteInput.Launch ||
+            input is RemoteInput.Navigate ||
+            input is RemoteInput.Back ||
+            input is RemoteInput.Forward ||
+            input is RemoteInput.Reload
+        ) {
+            delay(900L)
+            refreshRemoteStatus(silent = true)
         }
+    }
+
+    fun selectRemoteSite(site: RemoteReaderSite) {
+        _state.update { s ->
+            s.copy(
+                remote = s.remote.copy(
+                    activeSiteId = site.id,
+                    currentUrl = site.url.takeIf {
+                        it.startsWith("http://", ignoreCase = true) ||
+                            it.startsWith("https://", ignoreCase = true)
+                    } ?: s.remote.currentUrl,
+                )
+            )
+        }
+        sendRemoteInput(RemoteInput.Launch(site.launchTarget))
+    }
+
+    fun navigateRemoteUrl(rawUrl: String) {
+        val normalized = RemoteReaderProtocol.normalizeUserUrl(rawUrl)
+        if (normalized == null) {
+            _state.update { s -> s.copy(message = "Enter a valid http:// or https:// URL") }
+            return
+        }
+        _state.update { s ->
+            val matched = RemoteReaderProtocol.matchActiveSite(s.remote.sites, normalized)
+            s.copy(
+                remote = s.remote.copy(
+                    currentUrl = normalized,
+                    activeSiteId = matched?.id,
+                )
+            )
+        }
+        sendRemoteInput(RemoteInput.Navigate(normalized))
     }
 
     fun setRemoteTextSize(
@@ -8679,7 +8834,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         author: String? = null,
         paceMs: Int = 900,
         maxPages: Int = 500,
-        turnMethod: String = RemoteReaderProtocol.TURN_TAP_RIGHT,
+        turnMethod: String = _state.value.remote.defaultTurnMethod,
         renderMode: String = RemoteReaderProtocol.RENDER_MODE_TEXT,
     ) = viewModelScope.launch {
         val client = remoteClientOrNull()
@@ -8746,6 +8901,156 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         remotePageCache.markBcePendingResend(jobId)
         flushRemoteReaderQueue()
     }
+
+    fun loadCarrelCastCatalog(sync: Boolean = false) = viewModelScope.launch {
+        val client = remoteClientOrNull()
+        if (client == null) {
+            _state.update { s ->
+                s.copy(
+                    remote = s.remote.copy(
+                        catalogLoading = false,
+                        catalogSyncing = false,
+                        catalogError = "Configure a CarrelCast server in Book sources first",
+                    )
+                )
+            }
+            return@launch
+        }
+        _state.update { s ->
+            s.copy(
+                remote = s.remote.copy(
+                    catalogLoading = true,
+                    catalogSyncing = sync,
+                    catalogError = null,
+                )
+            )
+        }
+        val res = runCatching {
+            if (sync) client.syncCatalog() else client.getCatalog()
+        }
+        res.fold(
+            onSuccess = { catalog ->
+                runCatching { remotePageCache.reloadFromDisk() }
+                _state.update { s ->
+                    s.copy(
+                        remote = s.remote.copy(
+                            catalogBooks = catalog.books,
+                            catalogLastSyncedAt = catalog.lastSyncedAt ?: s.remote.catalogLastSyncedAt,
+                            catalogCurrentSite = catalog.currentSite ?: s.remote.catalogCurrentSite,
+                            catalogLoading = false,
+                            catalogSyncing = false,
+                            catalogError = null,
+                        ),
+                        message = if (sync) {
+                            if (catalog.books.isNotEmpty()) {
+                                "Synced ${catalog.books.size} books from CarrelCast"
+                            } else {
+                                "No books found yet — open CarrelCast to sign in to a reader site"
+                            }
+                        } else {
+                            s.message
+                        },
+                    )
+                }
+            },
+            onFailure = { e ->
+                _state.update { s ->
+                    s.copy(
+                        remote = s.remote.copy(
+                            catalogLoading = false,
+                            catalogSyncing = false,
+                            catalogError = e.message ?: "Failed to load CarrelCast catalog",
+                        ),
+                        message = if (sync) "Catalog sync failed: ${e.message}" else s.message,
+                    )
+                }
+            },
+        )
+    }
+
+    fun syncCarrelCastCatalog() = loadCarrelCastCatalog(sync = true)
+
+    fun prepareCarrelCastBook(book: CarrelCastCatalogBook) = viewModelScope.launch {
+        val client = remoteClientOrNull()
+        if (client == null) {
+            _state.update { it.copy(message = "Configure a CarrelCast server in Book sources first") }
+            return@launch
+        }
+        if (book.id in _state.value.remote.preparingBookIds) return@launch
+        _state.update { s ->
+            s.copy(
+                remote = s.remote.copy(
+                    preparingBookIds = s.remote.preparingBookIds + book.id,
+                )
+            )
+        }
+        val recipientPubKey = _state.value.readerDevicePubKey ?: ble.devicePubKey
+        val width = _state.value.readerScreenWidth
+        val height = _state.value.readerScreenHeight
+        val res = runCatching {
+            client.prepareCatalogBook(
+                bookId = book.id,
+                recipientPubKey = recipientPubKey,
+                paceMs = 1500,
+                maxPages = 0,
+                renderMode = RemoteReaderProtocol.RENDER_MODE_TEXT,
+                width = width,
+                height = height,
+            )
+        }
+        res.fold(
+            onSuccess = { job ->
+                remotePageCache.registerStartedJob(job)
+                _state.update { s ->
+                    val updatedBooks = s.remote.catalogBooks.map { entry ->
+                        if (entry.id == book.id) {
+                            entry.copy(
+                                status = job.status,
+                                jobId = job.jobId,
+                                pagesCaptured = maxOf(entry.pagesCaptured, job.pagesCaptured),
+                                complete = job.complete,
+                                encrypted = entry.encrypted || !recipientPubKey.isNullOrBlank(),
+                            )
+                        } else {
+                            entry
+                        }
+                    }
+                    s.copy(
+                        remote = s.remote.copy(
+                            catalogBooks = updatedBooks,
+                            activeCaptureJobId = job.jobId,
+                            serverMode = "capturing",
+                            preparingBookIds = s.remote.preparingBookIds - book.id,
+                        ),
+                        message = if (!recipientPubKey.isNullOrBlank()) {
+                            "Preparing \"${book.title}\" (.bce for paired reader)…"
+                        } else {
+                            "Preparing \"${book.title}\"…"
+                        },
+                    )
+                }
+                remotePageCache.startPull(
+                    scope = viewModelScope,
+                    jobId = job.jobId,
+                    source = ClientRemotePageSource(client),
+                    onPagesPulled = { flushRemoteReaderQueue() },
+                )
+            },
+            onFailure = { e ->
+                _state.update { s ->
+                    s.copy(
+                        remote = s.remote.copy(
+                            preparingBookIds = s.remote.preparingBookIds - book.id,
+                        ),
+                        message = "Prepare failed: ${e.message}",
+                    )
+                }
+            },
+        )
+    }
+
+    suspend fun loadCarrelCastCover(coverUrl: String): Bitmap? =
+        remoteClientOrNull()?.fetchCoverBitmap(coverUrl)
 
     fun pauseRemoteCapture(jobId: String) = viewModelScope.launch {
         val client = remoteClientOrNull()

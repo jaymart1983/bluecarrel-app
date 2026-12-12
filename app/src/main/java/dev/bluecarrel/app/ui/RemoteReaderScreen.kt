@@ -6,10 +6,13 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -18,7 +21,10 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowLeft
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.automirrored.filled.Send
+import androidx.compose.material.icons.filled.ArrowDropDown
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Delete
@@ -26,8 +32,10 @@ import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.*
+import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -43,16 +51,19 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.bluecarrel.app.MainViewModel
 import dev.bluecarrel.app.RemoteStreamState
 import dev.bluecarrel.app.UiState
-import dev.bluecarrel.app.data.RemoteAppEntry
+import dev.bluecarrel.app.data.CarrelCastCatalogBook
 import dev.bluecarrel.app.data.RemoteCachedJobState
 import dev.bluecarrel.app.data.RemoteDisplayConfig
 import dev.bluecarrel.app.data.RemoteDisplayProfile
 import dev.bluecarrel.app.data.RemoteInput
 import dev.bluecarrel.app.data.RemoteReaderProtocol
+import dev.bluecarrel.app.data.RemoteReaderSite
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -65,9 +76,10 @@ private val EINK_PAPER = Color(0xFFF6F5F0)
 
 /**
  * CarrelCast remote admin & preview surface:
- * live touch-interactive preview of a self-hosted CarrelCast server, e-ink 1-bit preview toggle,
- * live text-size/DPI/Paired-Reader display profile controls, keyboard & app switcher, and
- * device-bound encrypted BCE1 `.bce` capture + phone cache + BLE auto-sync.
+ * live touch-interactive preview of a self-hosted CarrelCast server, server-advertised reader
+ * sites menu & browser controls, e-ink 1-bit preview toggle, live text-size/DPI/Paired-Reader
+ * display profile controls, keyboard input, and device-bound encrypted BCE1 `.bce` capture +
+ * phone cache + BLE auto-sync.
  */
 @Composable
 fun RemoteReaderScreen(
@@ -80,6 +92,7 @@ fun RemoteReaderScreen(
     val frame by vm.remoteFrame.collectAsStateWithLifecycle()
 
     var showKeyboardDialog by remember { mutableStateOf(false) }
+    var showGoToUrlDialog by remember { mutableStateOf(false) }
     var showCaptureDialog by remember { mutableStateOf(false) }
     var confirmDeleteJob by remember { mutableStateOf<RemoteCachedJobState?>(null) }
 
@@ -133,10 +146,11 @@ fun RemoteReaderScreen(
         if (!configured) {
             RemoteUnconfiguredCard(onOpenSettings = onOpenSettings)
         } else {
-            // 1. Connection & ADB status bar
+            // 1. Connection & backend status bar
             RemoteStatusStrip(
                 streamState = remote.streamState,
-                adbConnected = remote.adbConnected,
+                isReady = remote.isBackendReady,
+                isChromium = remote.isChromiumBackend,
                 serverMode = remote.serverMode,
                 streamError = remote.streamError,
                 busy = remote.busy,
@@ -144,7 +158,29 @@ fun RemoteReaderScreen(
                 onOpenSettings = onOpenSettings,
             )
 
-            // 2. Live aspect-ratio-locked viewport with touch pass-through
+            // 2. Reader Sites menu bar + browser navigation & subtle current page/URL indicator
+            val useBrowserBack = remote.isChromiumBackend || remote.apps.isEmpty()
+            RemoteSitesMenuBar(
+                sites = remote.sites,
+                activeSite = remote.activeSite,
+                currentUrl = remote.currentUrl,
+                pageTitle = remote.pageTitle,
+                onSelectSite = { site -> vm.selectRemoteSite(site) },
+                onOpenGoToUrl = { showGoToUrlDialog = true },
+                onBack = {
+                    if (useBrowserBack) {
+                        vm.sendRemoteInput(RemoteInput.Back)
+                    } else {
+                        vm.sendRemoteInput(RemoteInput.Key(RemoteReaderProtocol.KEYCODE_BACK))
+                    }
+                },
+                onReload = { vm.sendRemoteInput(RemoteInput.Reload) },
+                onPrevPage = { vm.sendRemoteInput(RemoteInput.Key(RemoteReaderProtocol.KEYCODE_VOL_UP)) },
+                onNextPage = { vm.sendRemoteInput(RemoteInput.Key(RemoteReaderProtocol.KEYCODE_VOL_DOWN)) },
+                onKeyboard = { showKeyboardDialog = true },
+            )
+
+            // 3. Live aspect-ratio-locked viewport with touch pass-through
             RemotePreviewViewport(
                 frame = frame,
                 display = remote.display,
@@ -154,7 +190,7 @@ fun RemoteReaderScreen(
                 onResumePreview = { vm.startRemoteStream() },
             )
 
-            // 3. Preview utility row: 1-bit e-ink toggle, Send BMP frame, Reconnect
+            // 4. Preview utility row: 1-bit e-ink toggle, Send BMP frame, Reconnect (+ Home for legacy ADB)
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -183,6 +219,16 @@ fun RemoteReaderScreen(
                         Text("Send frame BMP")
                     }
                 }
+                if (!remote.isChromiumBackend && remote.apps.isNotEmpty()) {
+                    OutlinedButton(
+                        onClick = { vm.sendRemoteInput(RemoteInput.Key(RemoteReaderProtocol.KEYCODE_HOME)) },
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                    ) {
+                        Icon(Icons.Default.Home, contentDescription = "Home", modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("Home")
+                    }
+                }
                 if (remote.streamState == RemoteStreamState.ERROR ||
                     remote.streamState == RemoteStreamState.DISCONNECTED ||
                     remote.streamState == RemoteStreamState.PAUSED_FOR_CAPTURE
@@ -198,15 +244,6 @@ fun RemoteReaderScreen(
                 }
             }
 
-            // 4. Quick Action Strip: dynamic server apps (Kindle, Kobo, Libby, Aurora, …), Home, Back, Keyboard
-            RemoteQuickActionStrip(
-                apps = remote.apps,
-                onLaunch = { pkg -> vm.sendRemoteInput(RemoteInput.Launch(pkg)) },
-                onHome = { vm.sendRemoteInput(RemoteInput.Key(RemoteReaderProtocol.KEYCODE_HOME)) },
-                onBack = { vm.sendRemoteInput(RemoteInput.Key(RemoteReaderProtocol.KEYCODE_BACK)) },
-                onKeyboard = { showKeyboardDialog = true },
-            )
-
             // 5. Text Sizing, Density (DPI) & Paired Reader Display Profile Controls
             TextSizingControlsCard(
                 display = remote.display,
@@ -220,7 +257,23 @@ fun RemoteReaderScreen(
                 onSelectProfile = { profile -> vm.setRemoteDisplayProfile(profile) },
             )
 
-            // 6. Primary "Send to Reader" CTA
+            // 6. Sync Library to Store + Manual "Send to Reader" CTA
+            FilledTonalButton(
+                onClick = { vm.syncCarrelCastCatalog() },
+                enabled = !remote.catalogSyncing,
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                if (remote.catalogSyncing) {
+                    CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
+                    Spacer(Modifier.width(8.dp))
+                    Text("Syncing library to Store…")
+                } else {
+                    Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(8.dp))
+                    Text("Sync Library to Store")
+                }
+            }
+
             val capturing = remote.activeJob?.let { !it.complete && it.isServerActive } == true
             Button(
                 onClick = { showCaptureDialog = true },
@@ -281,15 +334,28 @@ fun RemoteReaderScreen(
         RemoteKeyboardDialog(
             onSend = { text ->
                 if (text.isNotEmpty()) vm.sendRemoteInput(RemoteInput.Text(text))
-                showKeyboardDialog = false
             },
+            onEnter = { vm.sendRemoteInput(RemoteInput.Key(RemoteReaderProtocol.KEY_ENTER)) },
+            onBackspace = { vm.sendRemoteInput(RemoteInput.Key(RemoteReaderProtocol.KEY_BACKSPACE)) },
             onDismiss = { showKeyboardDialog = false },
+        )
+    }
+
+    if (showGoToUrlDialog) {
+        GoToUrlDialog(
+            initialUrl = remote.currentUrl.orEmpty(),
+            onNavigate = { url ->
+                showGoToUrlDialog = false
+                vm.navigateRemoteUrl(url)
+            },
+            onDismiss = { showGoToUrlDialog = false },
         )
     }
 
     if (showCaptureDialog) {
         StartCaptureDialog(
             hasDevicePubKey = !state.readerDevicePubKey.isNullOrBlank(),
+            defaultTurnMethod = remote.defaultTurnMethod,
             onStart = { title, author, paceMs, maxPages, turnMethod, renderMode ->
                 showCaptureDialog = false
                 vm.startRemoteCapture(
@@ -361,7 +427,8 @@ private fun RemoteUnconfiguredCard(onOpenSettings: () -> Unit) {
 @Composable
 private fun RemoteStatusStrip(
     streamState: RemoteStreamState,
-    adbConnected: Boolean,
+    isReady: Boolean,
+    isChromium: Boolean,
     serverMode: String,
     streamError: String?,
     busy: Boolean,
@@ -375,6 +442,11 @@ private fun RemoteStatusStrip(
         RemoteStreamState.PAUSED_FOR_CAPTURE -> "Capturing" to MaterialTheme.colorScheme.primary
         RemoteStreamState.ERROR -> "Offline" to MaterialTheme.colorScheme.error
         RemoteStreamState.DISCONNECTED -> "Idle" to MaterialTheme.colorScheme.onSurfaceVariant
+    }
+    val backendStatus = if (isChromium) {
+        if (isReady) "Browser ready" else "Browser offline"
+    } else {
+        if (isReady) "ADB online" else "ADB offline"
     }
 
     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
@@ -395,7 +467,7 @@ private fun RemoteStatusStrip(
                         .background(dotColor)
                 )
                 Text(
-                    "$label · ${if (adbConnected) "ADB online" else "ADB offline"} · $serverMode",
+                    "$label · $backendStatus · $serverMode",
                     style = MaterialTheme.typography.labelLarge,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
@@ -425,6 +497,177 @@ private fun RemoteStatusStrip(
                 color = MaterialTheme.colorScheme.error,
                 maxLines = 2,
                 overflow = TextOverflow.Ellipsis,
+            )
+        }
+    }
+}
+
+@Composable
+private fun RemoteSitesMenuBar(
+    sites: List<RemoteReaderSite>,
+    activeSite: RemoteReaderSite?,
+    currentUrl: String?,
+    pageTitle: String?,
+    onSelectSite: (RemoteReaderSite) -> Unit,
+    onOpenGoToUrl: () -> Unit,
+    onBack: () -> Unit,
+    onReload: () -> Unit,
+    onPrevPage: () -> Unit,
+    onNextPage: () -> Unit,
+    onKeyboard: () -> Unit,
+) {
+    var menuExpanded by remember { mutableStateOf(false) }
+
+    Column(
+        modifier = Modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Box(modifier = Modifier.weight(1f, fill = false)) {
+                FilledTonalButton(
+                    onClick = { menuExpanded = true },
+                    contentPadding = PaddingValues(start = 12.dp, end = 6.dp, top = 6.dp, bottom = 6.dp),
+                    modifier = Modifier.heightIn(min = 36.dp),
+                ) {
+                    Text(
+                        text = activeSite?.label ?: "Sites",
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false),
+                    )
+                    Spacer(Modifier.width(2.dp))
+                    Icon(
+                        Icons.Default.ArrowDropDown,
+                        contentDescription = "Select reader site",
+                        modifier = Modifier.size(18.dp),
+                    )
+                }
+
+                DropdownMenu(
+                    expanded = menuExpanded,
+                    onDismissRequest = { menuExpanded = false },
+                ) {
+                    for (site in sites) {
+                        val selected = activeSite?.id == site.id
+                        val subtitle = site.url.trim()
+                            .takeIf { it.startsWith("http://", ignoreCase = true) || it.startsWith("https://", ignoreCase = true) }
+                            ?.removePrefix("https://")
+                            ?.removePrefix("http://")
+                            ?.trimEnd('/')
+                        DropdownMenuItem(
+                            text = {
+                                Column {
+                                    Text(
+                                        site.label,
+                                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                    if (!subtitle.isNullOrBlank()) {
+                                        Text(
+                                            subtitle,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
+                                }
+                            },
+                            leadingIcon = if (selected) {
+                                { Icon(Icons.Default.Check, contentDescription = null, modifier = Modifier.size(18.dp)) }
+                            } else null,
+                            onClick = {
+                                menuExpanded = false
+                                onSelectSite(site)
+                            },
+                        )
+                    }
+                    if (sites.isNotEmpty()) {
+                        HorizontalDivider()
+                    }
+                    DropdownMenuItem(
+                        text = { Text("Go to URL…") },
+                        leadingIcon = {
+                            Icon(Icons.Default.Search, contentDescription = null, modifier = Modifier.size(18.dp))
+                        },
+                        onClick = {
+                            menuExpanded = false
+                            onOpenGoToUrl()
+                        },
+                    )
+                }
+            }
+
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(2.dp),
+            ) {
+                IconButton(onClick = onBack, modifier = Modifier.size(34.dp)) {
+                    Icon(
+                        Icons.AutoMirrored.Filled.ArrowBack,
+                        contentDescription = "Back",
+                        modifier = Modifier.size(18.dp),
+                    )
+                }
+                IconButton(onClick = onReload, modifier = Modifier.size(34.dp)) {
+                    Icon(
+                        Icons.Default.Refresh,
+                        contentDescription = "Reload",
+                        modifier = Modifier.size(18.dp),
+                    )
+                }
+                IconButton(onClick = onPrevPage, modifier = Modifier.size(34.dp)) {
+                    Icon(
+                        Icons.AutoMirrored.Filled.KeyboardArrowLeft,
+                        contentDescription = "Previous page",
+                        modifier = Modifier.size(20.dp),
+                    )
+                }
+                IconButton(onClick = onNextPage, modifier = Modifier.size(34.dp)) {
+                    Icon(
+                        Icons.AutoMirrored.Filled.KeyboardArrowRight,
+                        contentDescription = "Next page",
+                        modifier = Modifier.size(20.dp),
+                    )
+                }
+                IconButton(onClick = onKeyboard, modifier = Modifier.size(34.dp)) {
+                    Icon(
+                        Icons.Default.Edit,
+                        contentDescription = "Keyboard",
+                        modifier = Modifier.size(18.dp),
+                    )
+                }
+            }
+        }
+
+        val cleanUrl = currentUrl?.trim()?.takeIf { it.isNotEmpty() }
+        val cleanTitle = pageTitle?.trim()?.takeIf { it.isNotEmpty() }
+        if (cleanUrl != null) {
+            val shortUrl = cleanUrl
+                .removePrefix("https://")
+                .removePrefix("http://")
+                .trimEnd('/')
+            val summary = if (cleanTitle != null && !shortUrl.equals(cleanTitle, ignoreCase = true)) {
+                "$cleanTitle · $shortUrl"
+            } else {
+                shortUrl
+            }
+            Text(
+                text = summary,
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(6.dp))
+                    .clickable(onClick = onOpenGoToUrl)
+                    .padding(horizontal = 4.dp, vertical = 2.dp),
             )
         }
     }
@@ -573,67 +816,6 @@ private fun RemotePreviewViewport(
                     modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
                 )
             }
-        }
-    }
-}
-
-@Composable
-private fun RemoteQuickActionStrip(
-    apps: List<RemoteAppEntry>,
-    onLaunch: (String) -> Unit,
-    onHome: () -> Unit,
-    onBack: () -> Unit,
-    onKeyboard: () -> Unit,
-) {
-    val shownApps = remember(apps) {
-        if (apps.isNotEmpty()) {
-            apps.filter { it.packageName.isNotBlank() }
-        } else {
-            listOf(
-                RemoteAppEntry("kindle", "Kindle", RemoteReaderProtocol.DEFAULT_KINDLE_PACKAGE, true),
-                RemoteAppEntry("kobo", "Kobo", RemoteReaderProtocol.DEFAULT_KOBO_PACKAGE, true),
-                RemoteAppEntry("libby", "Libby", RemoteReaderProtocol.DEFAULT_LIBBY_PACKAGE, true),
-            )
-        }
-    }
-
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .horizontalScroll(rememberScrollState()),
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        for (app in shownApps) {
-            FilledTonalButton(
-                onClick = { onLaunch(app.packageName) },
-                enabled = app.installed || apps.isEmpty(),
-                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
-            ) { Text(app.label) }
-        }
-        OutlinedButton(
-            onClick = onHome,
-            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
-        ) {
-            Icon(Icons.Default.Home, contentDescription = "Home", modifier = Modifier.size(16.dp))
-            Spacer(Modifier.width(4.dp))
-            Text("Home")
-        }
-        OutlinedButton(
-            onClick = onBack,
-            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
-        ) {
-            Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back", modifier = Modifier.size(16.dp))
-            Spacer(Modifier.width(4.dp))
-            Text("Back")
-        }
-        OutlinedButton(
-            onClick = onKeyboard,
-            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
-        ) {
-            Icon(Icons.Default.Edit, contentDescription = "Keyboard", modifier = Modifier.size(16.dp))
-            Spacer(Modifier.width(4.dp))
-            Text("Keyboard")
         }
     }
 }
@@ -970,31 +1152,137 @@ private fun CachedRemoteJobCard(
 @Composable
 private fun RemoteKeyboardDialog(
     onSend: (String) -> Unit,
+    onEnter: () -> Unit,
+    onBackspace: () -> Unit,
     onDismiss: () -> Unit,
 ) {
     var text by remember { mutableStateOf("") }
+    var lastActionNote by remember { mutableStateOf<String?>(null) }
+
+    fun sendCurrentText() {
+        if (text.isEmpty()) return
+        onSend(text)
+        text = ""
+        lastActionNote = "Text sent"
+    }
+
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("Send text to remote device") },
+        title = { Text("Keyboard input") },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text(
-                    "Type into the currently focused field on the remote Android (login, search, passphrase).",
+                    "Type into the focused field on CarrelCast (sign-in, search, URL, passphrase).",
                     style = MaterialTheme.typography.bodySmall,
                 )
                 OutlinedTextField(
                     value = text,
-                    onValueChange = { text = it },
+                    onValueChange = {
+                        text = it
+                        lastActionNote = null
+                    },
                     label = { Text("Text") },
                     singleLine = true,
                     keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
-                    keyboardActions = KeyboardActions(onSend = { onSend(text) }),
+                    keyboardActions = KeyboardActions(onSend = { sendCurrentText() }),
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    OutlinedButton(
+                        onClick = {
+                            onEnter()
+                            lastActionNote = "Sent Enter"
+                        },
+                        modifier = Modifier.weight(1f),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                    ) {
+                        Text("Enter ↵")
+                    }
+                    OutlinedButton(
+                        onClick = {
+                            onBackspace()
+                            lastActionNote = "Sent Backspace"
+                        },
+                        modifier = Modifier.weight(1f),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                    ) {
+                        Text("Backspace ⌫")
+                    }
+                }
+                lastActionNote?.let { note ->
+                    Text(
+                        note,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.primary,
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            Button(onClick = { sendCurrentText() }, enabled = text.isNotEmpty()) {
+                Text("Send text")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("Done") }
+        },
+    )
+}
+
+@Composable
+private fun GoToUrlDialog(
+    initialUrl: String,
+    onNavigate: (String) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    var url by remember(initialUrl) { mutableStateOf(initialUrl) }
+    var error by remember { mutableStateOf<String?>(null) }
+
+    fun submit() {
+        val normalized = RemoteReaderProtocol.normalizeUserUrl(url)
+        if (normalized == null) {
+            error = "Enter a valid http:// or https:// address"
+        } else {
+            onNavigate(normalized)
+        }
+    }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Go to URL") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    "Open any web reader or page on your CarrelCast server.",
+                    style = MaterialTheme.typography.bodySmall,
+                )
+                OutlinedTextField(
+                    value = url,
+                    onValueChange = {
+                        url = it
+                        error = null
+                    },
+                    label = { Text("Web address") },
+                    placeholder = { Text("https://...") },
+                    isError = error != null,
+                    supportingText = error?.let { msg -> { Text(msg) } },
+                    singleLine = true,
+                    keyboardOptions = KeyboardOptions(
+                        keyboardType = KeyboardType.Uri,
+                        imeAction = ImeAction.Go,
+                    ),
+                    keyboardActions = KeyboardActions(onGo = { submit() }),
                     modifier = Modifier.fillMaxWidth(),
                 )
             }
         },
         confirmButton = {
-            TextButton(onClick = { onSend(text) }, enabled = text.isNotEmpty()) { Text("Send") }
+            Button(onClick = { submit() }, enabled = url.trim().isNotEmpty()) {
+                Text("Open")
+            }
         },
         dismissButton = {
             TextButton(onClick = onDismiss) { Text("Cancel") }
@@ -1005,12 +1293,13 @@ private fun RemoteKeyboardDialog(
 @Composable
 private fun StartCaptureDialog(
     hasDevicePubKey: Boolean,
+    defaultTurnMethod: String,
     onStart: (title: String?, author: String?, paceMs: Int, maxPages: Int, turnMethod: String, renderMode: String) -> Unit,
     onDismiss: () -> Unit,
 ) {
     var title by remember { mutableStateOf("") }
     var author by remember { mutableStateOf("") }
-    var turnMethod by remember { mutableStateOf(RemoteReaderProtocol.TURN_TAP_RIGHT) }
+    var turnMethod by remember(defaultTurnMethod) { mutableStateOf(defaultTurnMethod) }
     var renderMode by remember { mutableStateOf(RemoteReaderProtocol.RENDER_MODE_TEXT) }
     var maxPagesText by remember { mutableStateOf("500") }
     var paceMsText by remember { mutableStateOf("900") }
@@ -1019,7 +1308,10 @@ private fun StartCaptureDialog(
         onDismissRequest = onDismiss,
         title = { Text("Capture book for reader") },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
                 Text(
                     if (hasDevicePubKey) {
                         "Open the book to the starting page first. CarrelCast will encrypt the captured pages with BCE1 for your paired reader and sync book.bce automatically."
@@ -1056,7 +1348,17 @@ private fun StartCaptureDialog(
                     )
                 }
                 Text("Page turn method", style = MaterialTheme.typography.labelLarge)
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    FilterChip(
+                        selected = turnMethod == RemoteReaderProtocol.TURN_ARROW_RIGHT,
+                        onClick = { turnMethod = RemoteReaderProtocol.TURN_ARROW_RIGHT },
+                        label = { Text("Arrow key (web reader)") },
+                    )
                     FilterChip(
                         selected = turnMethod == RemoteReaderProtocol.TURN_TAP_RIGHT,
                         onClick = { turnMethod = RemoteReaderProtocol.TURN_TAP_RIGHT },
@@ -1109,3 +1411,435 @@ private fun StartCaptureDialog(
         },
     )
 }
+
+/**
+ * Full-screen CarrelCast Remote Auth & Admin surface opened from the top-bar `More` menu
+ * or from the Store's "Open CarrelCast to sign in" action.
+ */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun CarrelCastAdminModal(
+    vm: MainViewModel,
+    state: UiState,
+    onOpenSettings: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val title = state.activeCarrelCastSource?.name?.ifBlank { "CarrelCast" } ?: "CarrelCast"
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false),
+    ) {
+        Scaffold(
+            modifier = Modifier.fillMaxSize(),
+            topBar = {
+                TopAppBar(
+                    navigationIcon = {
+                        IconButton(onClick = onDismiss) {
+                            Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Close CarrelCast")
+                        }
+                    },
+                    title = {
+                        Text(
+                            title,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    },
+                    actions = {
+                        TextButton(
+                            onClick = { vm.syncCarrelCastCatalog() },
+                            enabled = !state.remote.catalogSyncing,
+                        ) {
+                            if (state.remote.catalogSyncing) {
+                                CircularProgressIndicator(Modifier.size(14.dp), strokeWidth = 2.dp)
+                                Spacer(Modifier.width(6.dp))
+                            }
+                            Text("Sync to Store")
+                        }
+                        IconButton(onClick = onOpenSettings) {
+                            Icon(Icons.Default.Settings, contentDescription = "CarrelCast source settings")
+                        }
+                    },
+                )
+            },
+        ) { pad ->
+            Box(Modifier.padding(pad).fillMaxSize()) {
+                RemoteReaderScreen(
+                    vm = vm,
+                    state = state,
+                    onOpenSettings = onOpenSettings,
+                )
+            }
+        }
+    }
+}
+
+/**
+ * Store view for a configured CarrelCast source: displays books from `GET /api/catalog`,
+ * supports pull-to-refresh (`POST /api/catalog/sync`), one-tap `POST /api/catalog/{bookId}/prepare`
+ * with paired reader encryption + BLE auto-mirror, and quick access to the CarrelCast Remote Auth
+ * screen when the catalog is empty or needs re-authentication.
+ */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun CarrelCastStorePane(
+    vm: MainViewModel,
+    state: UiState,
+    onOpenCarrelCastAdmin: () -> Unit,
+    onOpenSources: () -> Unit,
+) {
+    val remote = state.remote
+    val activeSource = state.activeStoreCarrelCastSource
+    var filter by remember(state.activeStoreSourceId) { mutableStateOf("") }
+
+    LaunchedEffect(state.activeStoreSourceId) {
+        if (activeSource != null && remote.catalogBooks.isEmpty() && !remote.catalogLoading) {
+            vm.loadCarrelCastCatalog(sync = false)
+        }
+    }
+
+    val filteredBooks = remember(remote.catalogBooks, filter) {
+        val q = filter.trim().lowercase()
+        if (q.isEmpty()) {
+            remote.catalogBooks
+        } else {
+            remote.catalogBooks.filter { book ->
+                q in book.title.lowercase() ||
+                    q in book.author.lowercase() ||
+                    q in book.site.lowercase()
+            }
+        }
+    }
+
+    Column(Modifier.fillMaxSize()) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            OutlinedTextField(
+                value = filter,
+                onValueChange = { filter = it },
+                singleLine = true,
+                placeholder = { Text("Filter ${activeSource?.name ?: "CarrelCast"} books") },
+                trailingIcon = if (filter.isNotEmpty()) {
+                    {
+                        IconButton(onClick = { filter = "" }) {
+                            Icon(Icons.Default.Close, contentDescription = "Clear filter")
+                        }
+                    }
+                } else null,
+                modifier = Modifier.weight(1f),
+            )
+            OutlinedButton(
+                onClick = onOpenCarrelCastAdmin,
+                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+            ) { Text("Remote") }
+        }
+
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 2.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Column(Modifier.weight(1f)) {
+                Text(
+                    activeSource?.name ?: "CarrelCast",
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.Medium,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                val meta = buildList {
+                    remote.catalogCurrentSite?.takeIf { it.isNotBlank() }?.let { add(it) }
+                    remote.catalogLastSyncedAt?.takeIf { it.isNotBlank() }?.let { add("Synced $it") }
+                }.joinToString(" · ")
+                if (meta.isNotBlank()) {
+                    Text(
+                        meta,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+            TextButton(
+                onClick = { vm.syncCarrelCastCatalog() },
+                enabled = !remote.catalogSyncing && !remote.catalogLoading,
+            ) {
+                Text(if (remote.catalogSyncing) "Syncing…" else "Sync Library")
+            }
+        }
+
+        if (remote.catalogLoading || remote.catalogSyncing) {
+            LinearProgressIndicator(Modifier.fillMaxWidth())
+        }
+
+        PullToRefreshBox(
+            isRefreshing = remote.catalogSyncing,
+            onRefresh = { vm.syncCarrelCastCatalog() },
+            modifier = Modifier.fillMaxSize(),
+        ) {
+            if (remote.catalogError != null && remote.catalogBooks.isEmpty()) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .verticalScroll(rememberScrollState())
+                        .padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Text(
+                        remote.catalogError,
+                        color = MaterialTheme.colorScheme.error,
+                        style = MaterialTheme.typography.bodyMedium,
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Button(onClick = { vm.loadCarrelCastCatalog(sync = false) }) { Text("Retry") }
+                        OutlinedButton(onClick = onOpenCarrelCastAdmin) { Text("Open CarrelCast") }
+                        TextButton(onClick = onOpenSources) { Text("Settings") }
+                    }
+                }
+            } else if (remote.catalogBooks.isEmpty() && !remote.catalogLoading && !remote.catalogSyncing) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .verticalScroll(rememberScrollState())
+                        .padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    ElevatedCard(Modifier.fillMaxWidth()) {
+                        Column(
+                            modifier = Modifier.padding(18.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            Text(
+                                "No books in CarrelCast catalog yet",
+                                style = MaterialTheme.typography.titleMedium,
+                            )
+                            Text(
+                                "Open CarrelCast to sign in to a reader site and view your library, then tap Sync Library to populate your books right here in Store.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                            Button(
+                                onClick = onOpenCarrelCastAdmin,
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Text("Open CarrelCast to sign in")
+                            }
+                            OutlinedButton(
+                                onClick = { vm.syncCarrelCastCatalog() },
+                                enabled = !remote.catalogSyncing,
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text("Sync Library")
+                            }
+                        }
+                    }
+                }
+            } else {
+                LazyColumn(
+                    modifier = Modifier.fillMaxSize(),
+                    contentPadding = PaddingValues(bottom = 80.dp),
+                ) {
+                    if (remote.catalogError != null) {
+                        item {
+                            Text(
+                                remote.catalogError,
+                                color = MaterialTheme.colorScheme.error,
+                                style = MaterialTheme.typography.bodySmall,
+                                modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
+                            )
+                        }
+                    }
+                    items(filteredBooks, key = { "${it.site}:${it.id}" }) { book ->
+                        val cachedJob = book.jobId?.let { jid ->
+                            remote.jobs.firstOrNull { it.jobId == jid }
+                        }
+                        CarrelCastCatalogBookRow(
+                            book = book,
+                            cachedJob = cachedJob,
+                            preparing = book.id in remote.preparingBookIds,
+                            readerConnected = state.connected && state.authorized,
+                            supportsBceBook = state.readerSupportsBceV1,
+                            loadCover = { url -> vm.loadCarrelCastCover(url) },
+                            onPrepare = { vm.prepareCarrelCastBook(book) },
+                            onPullCached = { jid -> vm.pullRemoteJob(jid) },
+                            onSendBce = { jid -> vm.sendCachedBceToReader(jid) },
+                        )
+                        HorizontalDivider()
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun CarrelCastCatalogBookRow(
+    book: CarrelCastCatalogBook,
+    cachedJob: RemoteCachedJobState?,
+    preparing: Boolean,
+    readerConnected: Boolean,
+    supportsBceBook: Boolean,
+    loadCover: suspend (String) -> Bitmap?,
+    onPrepare: () -> Unit,
+    onPullCached: (String) -> Unit,
+    onSendBce: (String) -> Unit,
+) {
+    val cover by produceState<Bitmap?>(initialValue = null, key1 = book.coverUrl) {
+        value = book.coverUrl?.takeIf { it.isNotBlank() }?.let { loadCover(it) }
+    }
+
+    val pagesCaptured = maxOf(book.pagesCaptured, cachedJob?.serverPages ?: 0)
+    val isCapturing = preparing ||
+        cachedJob?.isServerActive == true ||
+        book.status.equals("capturing", ignoreCase = true) ||
+        book.status.equals("preparing", ignoreCase = true) ||
+        book.status.equals("running", ignoreCase = true) ||
+        book.status.equals("queued", ignoreCase = true)
+    val isOnReader = cachedJob?.bceSentToReader == true ||
+        (cachedJob != null && cachedJob.complete && cachedJob.phoneCachedPages > 0 &&
+            cachedJob.readerSentPages >= cachedJob.phoneCachedPages)
+    val isReadyOnPhone = !isOnReader && (
+        cachedJob?.hasBceBook == true ||
+            (cachedJob != null && cachedJob.complete && cachedJob.phoneCachedPages > 0) ||
+            book.complete
+        )
+
+    val statusText = when {
+        isOnReader -> "On reader"
+        isCapturing -> if (pagesCaptured > 0) "Capturing $pagesCaptured pages…" else "Capturing…"
+        isReadyOnPhone -> "Ready on phone"
+        else -> "Available"
+    }
+    val statusColor = when {
+        isOnReader -> STATUS_GREEN
+        isCapturing -> MaterialTheme.colorScheme.primary
+        isReadyOnPhone -> MaterialTheme.colorScheme.primary
+        else -> MaterialTheme.colorScheme.onSurfaceVariant
+    }
+
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 14.dp, vertical = 10.dp),
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Box(
+            modifier = Modifier
+                .size(width = 46.dp, height = 68.dp)
+                .clip(RoundedCornerShape(6.dp))
+                .background(EINK_PAPER)
+                .border(1.dp, MaterialTheme.colorScheme.outlineVariant, RoundedCornerShape(6.dp)),
+            contentAlignment = Alignment.Center,
+        ) {
+            if (cover != null) {
+                Image(
+                    bitmap = cover!!.asImageBitmap(),
+                    contentDescription = book.title,
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier.fillMaxSize(),
+                )
+            } else {
+                Text(
+                    book.title.take(2).uppercase(),
+                    style = MaterialTheme.typography.labelMedium,
+                    color = Color.DarkGray,
+                )
+            }
+        }
+
+        Column(
+            modifier = Modifier.weight(1f),
+            verticalArrangement = Arrangement.spacedBy(3.dp),
+        ) {
+            Text(
+                book.title,
+                style = MaterialTheme.typography.titleSmall,
+                fontWeight = FontWeight.Medium,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
+            if (book.author.isNotBlank()) {
+                Text(
+                    book.author,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                if (book.site.isNotBlank()) {
+                    Surface(
+                        shape = RoundedCornerShape(4.dp),
+                        color = MaterialTheme.colorScheme.secondaryContainer,
+                    ) {
+                        Text(
+                            book.site,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSecondaryContainer,
+                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp),
+                            maxLines = 1,
+                        )
+                    }
+                }
+                Text(
+                    statusText,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = statusColor,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
+
+        when {
+            isCapturing -> {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
+                }
+            }
+            cachedJob?.hasBceBook == true && readerConnected && supportsBceBook -> {
+                FilledTonalButton(
+                    onClick = { onSendBce(cachedJob.jobId) },
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                ) {
+                    Text(if (isOnReader) "Resend" else "Send to Reader")
+                }
+            }
+            cachedJob != null && cachedJob.needsPhonePull && !cachedJob.pulling -> {
+                FilledTonalButton(
+                    onClick = { onPullCached(cachedJob.jobId) },
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                ) {
+                    Text("Download")
+                }
+            }
+            else -> {
+                FilledTonalButton(
+                    onClick = onPrepare,
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                ) {
+                    Text(if (readerConnected) "Send to Reader" else "Download")
+                }
+            }
+        }
+    }
+}
+

@@ -468,44 +468,286 @@ class RemoteReaderTest {
     }
 
     @Test
-    fun carrelCastTab_isConditionalOnBookSourceOrLegacyUrl() {
-        // Default state: no CarrelCast source and blank legacy URL -> tab hidden.
+    fun navigationAndMoreMenu_twoTabsOnly_andDynamicConfiguredSources() {
+        // Main TabRow is strictly Library and Store (no CarrelCast tab).
+        assertEquals(listOf(AppTab.LIBRARY, AppTab.STORE), AppTab.entries)
+
+        // Default state: no sources configured -> More menu has zero dynamic source entries,
+        // and Store has zero external sources.
         val defaultState = UiState()
-        assertFalse(defaultState.showCarrelCastTab)
-        assertEquals(listOf(AppTab.LIBRARY, AppTab.STORE, AppTab.CARRELCAST), AppTab.entries)
+        assertTrue(defaultState.moreMenuSources.isEmpty())
+        assertTrue(defaultState.storeSources.isEmpty())
+        assertNull(defaultState.activeStoreCarrelCastSource)
 
-        // Adding a non-CarrelCast OPDS source does not show the CarrelCast tab.
-        val opdsOnly = UiState(
-            bookSources = listOf(
-                dev.bluecarrel.app.data.BookSourceConfig(
-                    id = "opds1",
-                    name = "Standard Ebooks",
-                    type = dev.bluecarrel.app.data.BookSourceType.OPDS,
-                    url = "https://standardebooks.org/feeds/opds",
-                )
-            )
+        // Adding OPDS + Kobo + CarrelCast populates BOTH Store sources and More menu entries.
+        val opdsSrc = dev.bluecarrel.app.data.BookSourceConfig(
+            id = "opds1",
+            name = "Standard Ebooks",
+            type = dev.bluecarrel.app.data.BookSourceType.OPDS,
+            url = "https://standardebooks.org/feeds/opds",
         )
-        assertFalse(opdsOnly.showCarrelCastTab)
-
-        // Adding a CarrelCast book source shows the CarrelCast tab.
-        val withCarrelCastSource = UiState(
-            bookSources = listOf(
-                dev.bluecarrel.app.data.BookSourceConfig(
-                    id = "cc1",
-                    name = "Home CarrelCast",
-                    type = dev.bluecarrel.app.data.BookSourceType.CARRELCAST,
-                    url = "http://unraid.falcon-neon.ts.net:8780",
-                )
-            )
+        val ccSrc = dev.bluecarrel.app.data.BookSourceConfig(
+            id = "cc1",
+            name = "Home CarrelCast",
+            type = dev.bluecarrel.app.data.BookSourceType.CARRELCAST,
+            url = "http://unraid.falcon-neon.ts.net:8780",
         )
-        assertTrue(withCarrelCastSource.showCarrelCastTab)
-        assertTrue(withCarrelCastSource.effectiveRemoteReaderConfigured)
+        val multiSourceState = UiState(
+            bookSources = listOf(opdsSrc, ccSrc),
+            activeStoreSourceId = "cc1",
+        )
+        assertEquals(listOf("opds1", "cc1"), multiSourceState.storeSources.map { it.id })
+        assertEquals(listOf("Standard Ebooks", "Home CarrelCast"), multiSourceState.moreMenuSources.map { it.label })
+        assertEquals(dev.bluecarrel.app.data.BookSourceType.CARRELCAST, multiSourceState.moreMenuSources[1].type)
+        assertEquals("cc1", multiSourceState.activeStoreCarrelCastSource?.id)
+        assertTrue(multiSourceState.effectiveRemoteReaderConfigured)
 
-        // Legacy Settings URL also shows the CarrelCast tab.
+        // Legacy Settings CarrelCast URL (without a BookSource entry) still surfaces in Store & More.
         val withLegacyUrl = UiState(
             config = Config(remoteReaderUrl = "http://unraid.falcon-neon.ts.net:8780"),
+            activeStoreSourceId = UiState.LEGACY_CARRELCAST_SOURCE_ID,
         )
-        assertTrue(withLegacyUrl.showCarrelCastTab)
+        assertEquals(1, withLegacyUrl.moreMenuSources.size)
+        assertEquals("CarrelCast", withLegacyUrl.moreMenuSources[0].label)
+        assertTrue(withLegacyUrl.moreMenuSources[0].isLegacyCarrelCast)
+        assertEquals(UiState.LEGACY_CARRELCAST_SOURCE_ID, withLegacyUrl.activeStoreCarrelCastSource?.id)
         assertTrue(withLegacyUrl.effectiveRemoteReaderConfigured)
+    }
+
+    @Test
+    fun catalogApi_parsesCatalogResponseAndBuildsPreparePayload() {
+        val catalogJson = """
+            {
+              "lastSyncedAt": "2026-12-12T23:00:00Z",
+              "currentSite": "Project Gutenberg",
+              "books": [
+                {
+                  "id": "pg-1342",
+                  "site": "gutenberg",
+                  "title": "Pride and Prejudice",
+                  "author": "Jane Austen",
+                  "coverUrl": "/api/catalog/pg-1342/cover.jpg",
+                  "openUrl": "https://www.gutenberg.org/ebooks/1342",
+                  "status": "available",
+                  "jobId": null,
+                  "pagesCaptured": 0,
+                  "complete": false,
+                  "encrypted": false
+                },
+                {
+                  "id": "lib-99",
+                  "site": "libby",
+                  "title": "Dune",
+                  "author": "Frank Herbert",
+                  "coverUrl": "https://covers.example.com/dune.jpg",
+                  "openUrl": "https://libbyapp.com/open/99",
+                  "status": "capturing",
+                  "jobId": "job-99",
+                  "pagesCaptured": 42,
+                  "complete": false,
+                  "encrypted": true
+                }
+              ]
+            }
+        """.trimIndent()
+        val parsed = RemoteReaderProtocol.parseCatalog(catalogJson)
+        assertEquals("2026-12-12T23:00:00Z", parsed.lastSyncedAt)
+        assertEquals("Project Gutenberg", parsed.currentSite)
+        assertEquals(2, parsed.books.size)
+
+        val first = parsed.books[0]
+        assertEquals("pg-1342", first.id)
+        assertEquals("gutenberg", first.site)
+        assertEquals("Pride and Prejudice", first.title)
+        assertEquals("Jane Austen", first.author)
+        assertEquals("/api/catalog/pg-1342/cover.jpg", first.coverUrl)
+        assertEquals("available", first.status)
+        assertNull(first.jobId)
+        assertFalse(first.complete)
+        assertFalse(first.encrypted)
+
+        val second = parsed.books[1]
+        assertEquals("job-99", second.jobId)
+        assertEquals(42, second.pagesCaptured)
+        assertTrue(second.encrypted)
+
+        // Bare JSON array fallback also parses cleanly.
+        val arrayCatalog = RemoteReaderProtocol.parseCatalog(
+            """[{"id":"b1","site":"archive","title":"Moby Dick","status":"complete"}]"""
+        )
+        assertEquals(1, arrayCatalog.books.size)
+        assertTrue(arrayCatalog.books[0].complete)
+
+        // Prepare book payload includes paired reader pubkey, dimensions, renderMode, paceMs, maxPages=0.
+        val kp = dev.bluecarrel.app.data.BceEncryptor.generateKeyPair()
+        val pubHex = dev.bluecarrel.app.data.BceEncryptor.encodeUncompressedPublicKeyHex(
+            kp.public as java.security.interfaces.ECPublicKey
+        )
+        val preparePayload = RemoteReaderProtocol.buildPrepareBookPayload(
+            recipientPubKey = pubHex,
+            paceMs = 1500,
+            maxPages = 0,
+            renderMode = RemoteReaderProtocol.RENDER_MODE_TEXT,
+            width = 480,
+            height = 800,
+        )
+        assertEquals(pubHex, preparePayload.getString("recipientPubKey"))
+        assertEquals(1500, preparePayload.getInt("paceMs"))
+        assertEquals(0, preparePayload.getInt("maxPages"))
+        assertEquals("text", preparePayload.getString("renderMode"))
+        assertEquals(480, preparePayload.getInt("width"))
+        assertEquals(800, preparePayload.getInt("height"))
+
+        // Invalid recipient key is omitted from prepare payload.
+        val noKeyPrepare = RemoteReaderProtocol.buildPrepareBookPayload(
+            recipientPubKey = "not-a-key",
+            width = 1072,
+            height = 1448,
+        )
+        assertFalse(noKeyPrepare.has("recipientPubKey"))
+        assertEquals(1072, noKeyPrepare.getInt("width"))
+        assertEquals(1448, noKeyPrepare.getInt("height"))
+    }
+
+    @Test
+    fun protocol_parsesChromiumHealthStatusSitesFallbackAndNavInputs() {
+        // Health with browserReady=true and no adbConnected is treated as ready seamlessly.
+        val chromiumHealthJson = """
+            {
+              "ok": true,
+              "browserReady": true,
+              "backend": "chromium",
+              "mode": "interactive",
+              "display": {"width": 480, "height": 800, "dpi": 220, "fontScale": 1.0}
+            }
+        """.trimIndent()
+        val chromiumHealth = RemoteReaderProtocol.parseHealth(chromiumHealthJson)
+        assertTrue(chromiumHealth.ok)
+        assertTrue(chromiumHealth.browserReady)
+        assertTrue(chromiumHealth.adbConnected)
+        assertTrue(chromiumHealth.isReady)
+        assertEquals("chromium", chromiumHealth.backend)
+
+        // Status with Chromium backend, sites list, currentUrl, and pageTitle.
+        val chromiumStatusJson = """
+            {
+              "browserReady": true,
+              "adbConnected": false,
+              "backend": "chromium",
+              "currentUrl": "https://www.gutenberg.org/cache/epub/1342/pg1342-images.html",
+              "pageTitle": "Pride and Prejudice",
+              "mode": "interactive",
+              "display": {"width": 480, "height": 800, "dpi": 220, "fontScale": 1.1},
+              "sites": [
+                {"id": "cloud_reader", "label": "Cloud Reader", "url": "https://read.example.com", "turnMethod": "arrow_right"},
+                {"id": "libby", "label": "Libby", "url": "https://libbyapp.com", "turnMethod": "tap_right"},
+                {"id": "gutenberg", "label": "Project Gutenberg", "url": "https://www.gutenberg.org", "turnMethod": "arrow_right"},
+                {"id": "archive", "label": "Internet Archive", "url": "https://archive.org", "turnMethod": "arrow_right"}
+              ],
+              "jobs": []
+            }
+        """.trimIndent()
+        val chromiumStatus = RemoteReaderProtocol.parseStatus(chromiumStatusJson)
+        assertTrue(chromiumStatus.browserReady)
+        assertTrue(chromiumStatus.isReady)
+        assertEquals("chromium", chromiumStatus.backend)
+        assertEquals("https://www.gutenberg.org/cache/epub/1342/pg1342-images.html", chromiumStatus.currentUrl)
+        assertEquals("Pride and Prejudice", chromiumStatus.pageTitle)
+        assertEquals(4, chromiumStatus.sites.size)
+        assertEquals("cloud_reader", chromiumStatus.sites[0].id)
+        assertEquals("Cloud Reader", chromiumStatus.sites[0].label)
+        assertEquals("https://read.example.com", chromiumStatus.sites[0].url)
+        assertEquals("arrow_right", chromiumStatus.sites[0].turnMethod)
+        assertEquals("cloud_reader", chromiumStatus.sites[0].launchTarget)
+        assertEquals("tap_right", chromiumStatus.sites[1].turnMethod)
+
+        // Active site matching & defaultTurnMethod.
+        val matched = RemoteReaderProtocol.matchActiveSite(chromiumStatus.sites, chromiumStatus.currentUrl)
+        assertEquals("gutenberg", matched?.id)
+        assertEquals(
+            RemoteReaderProtocol.TURN_ARROW_RIGHT,
+            RemoteReaderProtocol.defaultTurnMethod(chromiumStatus.backend, matched),
+        )
+        assertEquals(
+            RemoteReaderProtocol.TURN_TAP_RIGHT,
+            RemoteReaderProtocol.defaultTurnMethod(chromiumStatus.backend, chromiumStatus.sites[1]),
+        )
+        assertEquals(
+            RemoteReaderProtocol.TURN_ARROW_RIGHT,
+            RemoteReaderProtocol.defaultTurnMethod("chromium", null),
+        )
+        assertEquals(
+            RemoteReaderProtocol.TURN_TAP_RIGHT,
+            RemoteReaderProtocol.defaultTurnMethod(null, null),
+        )
+
+        // Fallback to `apps` when `sites` is absent.
+        val legacyStatusJson = """
+            {
+              "adbConnected": true,
+              "mode": "idle",
+              "display": {"width": 480, "height": 800, "dpi": 220, "fontScale": 1.0},
+              "apps": [
+                {"id": "reader_a", "label": "Reader A", "package": "org.example.readera", "installed": true}
+              ],
+              "jobs": []
+            }
+        """.trimIndent()
+        val legacyStatus = RemoteReaderProtocol.parseStatus(legacyStatusJson)
+        assertTrue(legacyStatus.isReady)
+        assertFalse(legacyStatus.browserReady)
+        assertNull(legacyStatus.backend)
+        assertEquals(1, legacyStatus.sites.size)
+        assertEquals("reader_a", legacyStatus.sites[0].id)
+        assertEquals("Reader A", legacyStatus.sites[0].label)
+        assertEquals("org.example.readera", legacyStatus.sites[0].launchTarget)
+        assertEquals(RemoteReaderProtocol.TURN_TAP_RIGHT, legacyStatus.sites[0].turnMethod)
+
+        // Browser navigation input serialization + Enter/Backspace keycodes.
+        val nav = RemoteInput.Navigate("https://www.gutenberg.org").toJson()
+        assertEquals("navigate", nav.getString("type"))
+        assertEquals("https://www.gutenberg.org", nav.getString("url"))
+
+        val reload = RemoteInput.Reload.toJson()
+        assertEquals("reload", reload.getString("type"))
+
+        val back = RemoteInput.Back.toJson()
+        assertEquals("back", back.getString("type"))
+
+        val forward = RemoteInput.Forward.toJson()
+        assertEquals("forward", forward.getString("type"))
+
+        val enter = RemoteInput.Key(RemoteReaderProtocol.KEY_ENTER).toJson()
+        assertEquals("key", enter.getString("type"))
+        assertEquals(66, enter.getInt("keycode"))
+
+        val backspace = RemoteInput.Key(RemoteReaderProtocol.KEY_BACKSPACE).toJson()
+        assertEquals("key", backspace.getString("type"))
+        assertEquals(67, backspace.getInt("keycode"))
+
+        // Start capture payload supports arrow_right turnMethod.
+        val capturePayload = RemoteReaderProtocol.buildStartCapturePayload(
+            title = "Pride and Prejudice",
+            turnMethod = RemoteReaderProtocol.TURN_ARROW_RIGHT,
+        )
+        assertEquals("arrow_right", capturePayload.getString("turnMethod"))
+
+        // URL normalization helper.
+        assertEquals("https://www.gutenberg.org/", RemoteReaderProtocol.normalizeUserUrl("www.gutenberg.org"))
+        assertEquals("http://localhost:8080/book", RemoteReaderProtocol.normalizeUserUrl("http://localhost:8080/book"))
+        assertNull(RemoteReaderProtocol.normalizeUserUrl("   "))
+        assertNull(RemoteReaderProtocol.normalizeUserUrl("javascript:alert(1)"))
+
+        // UI state helpers reflect Chromium backend and active site turn method.
+        val uiRemote = RemoteReaderUiState(
+            browserReady = true,
+            backend = "chromium",
+            currentUrl = "https://libbyapp.com/shelf",
+            sites = chromiumStatus.sites,
+        )
+        assertTrue(uiRemote.isBackendReady)
+        assertTrue(uiRemote.isChromiumBackend)
+        assertEquals("libby", uiRemote.activeSite?.id)
+        assertEquals(RemoteReaderProtocol.TURN_TAP_RIGHT, uiRemote.defaultTurnMethod)
     }
 }
