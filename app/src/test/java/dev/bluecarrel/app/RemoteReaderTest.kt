@@ -750,4 +750,67 @@ class RemoteReaderTest {
         assertEquals("libby", uiRemote.activeSite?.id)
         assertEquals(RemoteReaderProtocol.TURN_TAP_RIGHT, uiRemote.defaultTurnMethod)
     }
+
+    @Test
+    fun protocol_parsesInputFocusEventsAndIgnoresOtherMessages() {
+        val emailJson = """
+            {
+              "type": "input_focus",
+              "focused": true,
+              "inputType": "email",
+              "placeholder": "Email or mobile phone number"
+            }
+        """.trimIndent()
+        val emailFocus = RemoteReaderProtocol.parseInputFocus(emailJson)
+        assertNotNull(emailFocus)
+        assertTrue(emailFocus!!.focused)
+        assertEquals("email", emailFocus.inputType)
+        assertEquals("Email or mobile phone number", emailFocus.placeholder)
+
+        val passwordJson = """
+            {
+              "type": "input_focus",
+              "focused": true,
+              "inputType": "PASSWORD",
+              "placeholder": "Amazon password"
+            }
+        """.trimIndent()
+        val passwordFocus = RemoteReaderProtocol.parseInputFocus(passwordJson)
+        assertNotNull(passwordFocus)
+        assertTrue(passwordFocus!!.focused)
+        assertEquals("password", passwordFocus.inputType)
+        assertEquals("Amazon password", passwordFocus.placeholder)
+
+        val blurredJson = """{"type":"input_focus","focused":false,"inputType":"","placeholder":""}"""
+        val blurredFocus = RemoteReaderProtocol.parseInputFocus(blurredJson)
+        assertNotNull(blurredFocus)
+        assertFalse(blurredFocus!!.focused)
+        assertEquals("text", blurredFocus.inputType)
+        assertEquals("", blurredFocus.placeholder)
+
+        // Non-input_focus JSON messages and malformed strings return null.
+        assertNull(RemoteReaderProtocol.parseInputFocus("""{"type":"status","mode":"interactive"}"""))
+        assertNull(RemoteReaderProtocol.parseInputFocus("""{"ok":true}"""))
+        assertNull(RemoteReaderProtocol.parseInputFocus("not-json"))
+        assertNull(RemoteReaderProtocol.parseInputFocus(""))
+
+        // HTTP POST /api/input fallback parses optional nested inputFocus object.
+        val httpResp = """
+            {
+              "ok": true,
+              "inputFocus": {
+                "focused": true,
+                "inputType": "tel",
+                "placeholder": "Mobile number"
+              }
+            }
+        """.trimIndent()
+        val httpFocus = RemoteReaderProtocol.parseInputFocusFromResponse(httpResp)
+        assertNotNull(httpFocus)
+        assertTrue(httpFocus!!.focused)
+        assertEquals("tel", httpFocus.inputType)
+        assertEquals("Mobile number", httpFocus.placeholder)
+
+        assertNull(RemoteReaderProtocol.parseInputFocusFromResponse("""{"ok":true}"""))
+    }
 }

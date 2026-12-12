@@ -49,6 +49,7 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * The app's top-level surfaces.
@@ -725,6 +726,7 @@ data class RemoteReaderUiState(
     val catalogSyncing: Boolean = false,
     val catalogError: String? = null,
     val preparingBookIds: Set<String> = emptySet(),
+    val inputFocus: RemoteInputFocus? = null,
 ) {
     /** True when either the Chromium browser backend or a legacy ADB target is ready. */
     val isBackendReady: Boolean get() = browserReady || adbConnected
@@ -926,6 +928,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     private var remoteStreamSession: RemoteStreamSession? = null
     private var remoteStreamSupervisor: Job? = null
     private var remoteStreamRequested = false
+    private val remoteInputFocusSeq = AtomicLong(0L)
     private val readerPageDelivery: ReaderPageDelivery = object : ReaderPageDelivery {
         override fun isReaderReady(): Boolean {
             val s = _state.value
@@ -8631,6 +8634,9 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                     onClosed = { reason ->
                         closedSignal.complete(reason)
                     },
+                    onInputFocus = { focus ->
+                        onRemoteInputFocus(focus)
+                    },
                 )
                 synchronized(remoteStreamLock) {
                     if (!remoteStreamRequested) {
@@ -8702,6 +8708,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 remote = s.remote.copy(
                     streamState = if (pausedForCapture) RemoteStreamState.PAUSED_FOR_CAPTURE
                     else RemoteStreamState.DISCONNECTED,
+                    inputFocus = null,
                 )
             )
         }
@@ -8716,14 +8723,70 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    private fun onRemoteInputFocus(focus: RemoteInputFocus) {
+        _state.update { s ->
+            val next = if (focus.focused) {
+                focus.copy(seq = remoteInputFocusSeq.incrementAndGet())
+            } else {
+                focus.copy(seq = s.remote.inputFocus?.seq ?: 0L)
+            }
+            s.copy(remote = s.remote.copy(inputFocus = next))
+        }
+    }
+
+    fun clearRemoteInputFocus() {
+        _state.update { s ->
+            if (s.remote.inputFocus == null) s
+            else s.copy(remote = s.remote.copy(inputFocus = null))
+        }
+    }
+
+    fun sendRemoteText(text: String, submitEnter: Boolean = false) = viewModelScope.launch {
+        if (text.isEmpty() && !submitEnter) return@launch
+        val client = remoteClientOrNull()
+        suspend fun dispatch(input: RemoteInput): Boolean {
+            val sentOverWs = synchronized(remoteStreamLock) { remoteStreamSession?.sendInput(input) == true }
+            if (sentOverWs) return true
+            if (client == null) return false
+            return runCatching { client.sendInput(input) }.fold(
+                onSuccess = { focus ->
+                    if (focus != null) onRemoteInputFocus(focus)
+                    true
+                },
+                onFailure = { e ->
+                    _state.update { s -> s.copy(message = "Input failed: ${e.message}") }
+                    false
+                },
+            )
+        }
+        if (text.isNotEmpty()) {
+            if (!dispatch(RemoteInput.Text(text))) return@launch
+        }
+        if (submitEnter) {
+            if (text.isNotEmpty()) delay(60L)
+            dispatch(RemoteInput.Key(RemoteReaderProtocol.KEYCODE_ENTER))
+        }
+        if (_state.value.remote.streamState == RemoteStreamState.HTTP_FALLBACK && client != null) {
+            delay(250L)
+            runCatching { client.fetchFrameBitmap(_state.value.remote.preview1Bit) }
+                .getOrNull()
+                ?.let { _remoteFrame.value = it }
+        }
+    }
+
     fun sendRemoteInput(input: RemoteInput) = viewModelScope.launch {
         val sentOverWs = synchronized(remoteStreamLock) { remoteStreamSession?.sendInput(input) == true }
         if (!sentOverWs) {
             val client = remoteClientOrNull() ?: return@launch
             val res = runCatching { client.sendInput(input) }
-            res.onFailure { e ->
-                _state.update { s -> s.copy(message = "Input failed: ${e.message}") }
-            }
+            res.fold(
+                onSuccess = { focus ->
+                    if (focus != null) onRemoteInputFocus(focus)
+                },
+                onFailure = { e ->
+                    _state.update { s -> s.copy(message = "Input failed: ${e.message}") }
+                },
+            )
             // If we are in HTTP fallback mode, pull an updated frame right after input.
             if (_state.value.remote.streamState == RemoteStreamState.HTTP_FALLBACK) {
                 delay(250L)

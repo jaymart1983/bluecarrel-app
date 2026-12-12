@@ -40,14 +40,19 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -62,6 +67,7 @@ import dev.bluecarrel.app.data.RemoteCachedJobState
 import dev.bluecarrel.app.data.RemoteDisplayConfig
 import dev.bluecarrel.app.data.RemoteDisplayProfile
 import dev.bluecarrel.app.data.RemoteInput
+import dev.bluecarrel.app.data.RemoteInputFocus
 import dev.bluecarrel.app.data.RemoteReaderProtocol
 import dev.bluecarrel.app.data.RemoteReaderSite
 import kotlinx.coroutines.Dispatchers
@@ -91,10 +97,21 @@ fun RemoteReaderScreen(
     val configured = state.effectiveRemoteReaderConfigured
     val frame by vm.remoteFrame.collectAsStateWithLifecycle()
 
-    var showKeyboardDialog by remember { mutableStateOf(false) }
+    var manualKeyboardOpen by remember { mutableStateOf(false) }
+    var manualKeyboardSeq by remember { mutableLongStateOf(0L) }
     var showGoToUrlDialog by remember { mutableStateOf(false) }
     var showCaptureDialog by remember { mutableStateOf(false) }
     var confirmDeleteJob by remember { mutableStateOf<RemoteCachedJobState?>(null) }
+
+    val inputFocus = remote.inputFocus
+    val keyboardBarOpen = manualKeyboardOpen || (inputFocus?.focused == true)
+    val keyboardController = LocalSoftwareKeyboardController.current
+
+    LaunchedEffect(keyboardBarOpen) {
+        if (!keyboardBarOpen) {
+            keyboardController?.hide()
+        }
+    }
 
     // Connect stream while the CarrelCast tab is active; disconnect cleanly when leaving.
     // Background page pulls remain alive in MainViewModel.
@@ -177,7 +194,6 @@ fun RemoteReaderScreen(
                 onReload = { vm.sendRemoteInput(RemoteInput.Reload) },
                 onPrevPage = { vm.sendRemoteInput(RemoteInput.Key(RemoteReaderProtocol.KEYCODE_VOL_UP)) },
                 onNextPage = { vm.sendRemoteInput(RemoteInput.Key(RemoteReaderProtocol.KEYCODE_VOL_DOWN)) },
-                onKeyboard = { showKeyboardDialog = true },
             )
 
             // 3. Live aspect-ratio-locked viewport with touch pass-through
@@ -190,7 +206,23 @@ fun RemoteReaderScreen(
                 onResumePreview = { vm.startRemoteStream() },
             )
 
-            // 4. Preview utility row: 1-bit e-ink toggle, Send BMP frame, Reconnect (+ Home for legacy ADB)
+            // 3b. Inline docked keyboard bar — auto-pops on remote input focus or Keyboard button tap
+            if (keyboardBarOpen) {
+                RemoteInlineKeyboardBar(
+                    inputFocus = inputFocus,
+                    manualOpenSeq = manualKeyboardSeq,
+                    keyboardBarOpen = keyboardBarOpen,
+                    onSend = { text, submitEnter -> vm.sendRemoteText(text, submitEnter) },
+                    onBackspace = { vm.sendRemoteInput(RemoteInput.Key(RemoteReaderProtocol.KEYCODE_BACKSPACE)) },
+                    onClose = {
+                        manualKeyboardOpen = false
+                        vm.clearRemoteInputFocus()
+                        keyboardController?.hide()
+                    },
+                )
+            }
+
+            // 4. Preview utility row: Keyboard pill, 1-bit e-ink toggle, Send BMP frame, Reconnect (+ Home for legacy ADB)
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -198,6 +230,32 @@ fun RemoteReaderScreen(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
+                if (keyboardBarOpen) {
+                    Button(
+                        onClick = {
+                            manualKeyboardOpen = false
+                            vm.clearRemoteInputFocus()
+                            keyboardController?.hide()
+                        },
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                    ) {
+                        Icon(Icons.Default.Edit, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("Keyboard")
+                    }
+                } else {
+                    FilledTonalButton(
+                        onClick = {
+                            manualKeyboardOpen = true
+                            manualKeyboardSeq++
+                        },
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                    ) {
+                        Icon(Icons.Default.Edit, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("Keyboard")
+                    }
+                }
                 FilterChip(
                     selected = remote.preview1Bit,
                     onClick = { vm.setRemotePreview1Bit(!remote.preview1Bit) },
@@ -328,17 +386,6 @@ fun RemoteReaderScreen(
                 )
             }
         }
-    }
-
-    if (showKeyboardDialog) {
-        RemoteKeyboardDialog(
-            onSend = { text ->
-                if (text.isNotEmpty()) vm.sendRemoteInput(RemoteInput.Text(text))
-            },
-            onEnter = { vm.sendRemoteInput(RemoteInput.Key(RemoteReaderProtocol.KEY_ENTER)) },
-            onBackspace = { vm.sendRemoteInput(RemoteInput.Key(RemoteReaderProtocol.KEY_BACKSPACE)) },
-            onDismiss = { showKeyboardDialog = false },
-        )
     }
 
     if (showGoToUrlDialog) {
@@ -514,7 +561,6 @@ private fun RemoteSitesMenuBar(
     onReload: () -> Unit,
     onPrevPage: () -> Unit,
     onNextPage: () -> Unit,
-    onKeyboard: () -> Unit,
 ) {
     var menuExpanded by remember { mutableStateOf(false) }
 
@@ -633,13 +679,6 @@ private fun RemoteSitesMenuBar(
                         Icons.AutoMirrored.Filled.KeyboardArrowRight,
                         contentDescription = "Next page",
                         modifier = Modifier.size(20.dp),
-                    )
-                }
-                IconButton(onClick = onKeyboard, modifier = Modifier.size(34.dp)) {
-                    Icon(
-                        Icons.Default.Edit,
-                        contentDescription = "Keyboard",
-                        modifier = Modifier.size(18.dp),
                     )
                 }
             }
@@ -1150,86 +1189,170 @@ private fun CachedRemoteJobCard(
 }
 
 @Composable
-private fun RemoteKeyboardDialog(
-    onSend: (String) -> Unit,
-    onEnter: () -> Unit,
+private fun RemoteInlineKeyboardBar(
+    inputFocus: RemoteInputFocus?,
+    manualOpenSeq: Long,
+    keyboardBarOpen: Boolean,
+    onSend: (text: String, submitEnter: Boolean) -> Unit,
     onBackspace: () -> Unit,
-    onDismiss: () -> Unit,
+    onClose: () -> Unit,
 ) {
     var text by remember { mutableStateOf("") }
-    var lastActionNote by remember { mutableStateOf<String?>(null) }
+    var showPassword by remember(inputFocus?.seq) { mutableStateOf(false) }
+    val focusRequester = remember { FocusRequester() }
+    val keyboardController = LocalSoftwareKeyboardController.current
 
-    fun sendCurrentText() {
-        if (text.isEmpty()) return
-        onSend(text)
-        text = ""
-        lastActionNote = "Text sent"
+    val normalizedType = inputFocus?.inputType?.trim()?.lowercase().orEmpty()
+    val isPassword = normalizedType == "password"
+    val keyboardType = when (normalizedType) {
+        "email" -> KeyboardType.Email
+        "password" -> KeyboardType.Password
+        "number", "tel" -> KeyboardType.Number
+        "url" -> KeyboardType.Uri
+        else -> KeyboardType.Text
+    }
+    val hintText = inputFocus?.placeholder?.takeIf { it.isNotBlank() } ?: when (normalizedType) {
+        "email" -> "Email address"
+        "password" -> "Password"
+        "number", "tel" -> "Enter number"
+        "url" -> "Enter URL"
+        "search" -> "Search…"
+        else -> "Type into focused remote field…"
+    }
+    val headerLabel = when (normalizedType) {
+        "email" -> "Email input"
+        "password" -> "Password input"
+        "number", "tel" -> "Number input"
+        "url" -> "URL input"
+        "search" -> "Search input"
+        else -> "Remote keyboard"
     }
 
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text("Keyboard input") },
-        text = {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+    LaunchedEffect(inputFocus?.seq, manualOpenSeq, keyboardBarOpen) {
+        if (keyboardBarOpen) {
+            withFrameNanos { }
+            runCatching { focusRequester.requestFocus() }
+            keyboardController?.show()
+        }
+    }
+
+    fun submitText(submitEnter: Boolean) {
+        if (text.isEmpty() && !submitEnter) return
+        onSend(text, submitEnter)
+        text = ""
+    }
+
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(14.dp),
+        tonalElevation = 4.dp,
+        shadowElevation = 2.dp,
+        border = BorderStroke(1.5.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.55f)),
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 10.dp, vertical = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
                 Text(
-                    "Type into the focused field on CarrelCast (sign-in, search, URL, passphrase).",
-                    style = MaterialTheme.typography.bodySmall,
+                    text = headerLabel,
+                    style = MaterialTheme.typography.labelMedium,
+                    fontWeight = FontWeight.SemiBold,
+                    color = MaterialTheme.colorScheme.primary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                 )
-                OutlinedTextField(
-                    value = text,
-                    onValueChange = {
-                        text = it
-                        lastActionNote = null
-                    },
-                    label = { Text("Text") },
-                    singleLine = true,
-                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
-                    keyboardActions = KeyboardActions(onSend = { sendCurrentText() }),
-                    modifier = Modifier.fillMaxWidth(),
-                )
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                IconButton(
+                    onClick = onClose,
+                    modifier = Modifier.size(28.dp),
                 ) {
-                    OutlinedButton(
-                        onClick = {
-                            onEnter()
-                            lastActionNote = "Sent Enter"
-                        },
-                        modifier = Modifier.weight(1f),
-                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
-                    ) {
-                        Text("Enter ↵")
-                    }
-                    OutlinedButton(
-                        onClick = {
-                            onBackspace()
-                            lastActionNote = "Sent Backspace"
-                        },
-                        modifier = Modifier.weight(1f),
-                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
-                    ) {
-                        Text("Backspace ⌫")
-                    }
-                }
-                lastActionNote?.let { note ->
-                    Text(
-                        note,
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.primary,
+                    Icon(
+                        Icons.Default.Close,
+                        contentDescription = "Close keyboard",
+                        modifier = Modifier.size(18.dp),
                     )
                 }
             }
-        },
-        confirmButton = {
-            Button(onClick = { sendCurrentText() }, enabled = text.isNotEmpty()) {
-                Text("Send text")
+
+            OutlinedTextField(
+                value = text,
+                onValueChange = { text = it },
+                placeholder = {
+                    Text(
+                        hintText,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                },
+                singleLine = true,
+                visualTransformation = if (isPassword && !showPassword) {
+                    PasswordVisualTransformation()
+                } else {
+                    VisualTransformation.None
+                },
+                trailingIcon = if (isPassword) {
+                    {
+                        TextButton(
+                            onClick = { showPassword = !showPassword },
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                        ) {
+                            Text(
+                                if (showPassword) "Hide" else "Show",
+                                style = MaterialTheme.typography.labelMedium,
+                            )
+                        }
+                    }
+                } else {
+                    null
+                },
+                keyboardOptions = KeyboardOptions(
+                    keyboardType = keyboardType,
+                    imeAction = ImeAction.Send,
+                    autoCorrectEnabled = !isPassword && normalizedType != "email" && normalizedType != "url",
+                ),
+                keyboardActions = KeyboardActions(
+                    onSend = { submitText(submitEnter = false) },
+                ),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .focusRequester(focusRequester),
+            )
+
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                FilledTonalButton(
+                    onClick = { submitText(submitEnter = false) },
+                    enabled = text.isNotEmpty(),
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                ) {
+                    Text("Send")
+                }
+                Button(
+                    onClick = { submitText(submitEnter = true) },
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                ) {
+                    Text("Send & Enter ↵")
+                }
+                OutlinedButton(
+                    onClick = onBackspace,
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                ) {
+                    Text("⌫")
+                }
             }
-        },
-        dismissButton = {
-            TextButton(onClick = onDismiss) { Text("Done") }
-        },
-    )
+        }
+    }
 }
 
 @Composable
@@ -1427,7 +1550,10 @@ fun CarrelCastAdminModal(
     val title = state.activeCarrelCastSource?.name?.ifBlank { "CarrelCast" } ?: "CarrelCast"
     Dialog(
         onDismissRequest = onDismiss,
-        properties = DialogProperties(usePlatformDefaultWidth = false),
+        properties = DialogProperties(
+            usePlatformDefaultWidth = false,
+            decorFitsSystemWindows = false,
+        ),
     ) {
         Scaffold(
             modifier = Modifier.fillMaxSize(),
@@ -1463,7 +1589,13 @@ fun CarrelCastAdminModal(
                 )
             },
         ) { pad ->
-            Box(Modifier.padding(pad).fillMaxSize()) {
+            Box(
+                Modifier
+                    .fillMaxSize()
+                    .padding(pad)
+                    .consumeWindowInsets(pad)
+                    .imePadding()
+            ) {
                 RemoteReaderScreen(
                     vm = vm,
                     state = state,

@@ -192,6 +192,14 @@ data class CarrelCastCatalogResponse(
     val currentSite: String? = null,
 )
 
+/** Focused text-field state reported by CarrelCast over `WS /api/stream` or `POST /api/input`. */
+data class RemoteInputFocus(
+    val focused: Boolean,
+    val inputType: String = "text",
+    val placeholder: String = "",
+    val seq: Long = 0L,
+)
+
 /** Touch, key, text, navigation, and launch events accepted by WS `/api/stream` and `POST /api/input`. */
 sealed class RemoteInput {
     abstract fun toJson(): JSONObject
@@ -680,6 +688,46 @@ object RemoteReaderProtocol {
             currentSite = optNonBlankString(root, "currentSite"),
         )
     }
+
+    /**
+     * Parses a WebSocket JSON text event with `"type": "input_focus"`.
+     * Returns null for non-`input_focus` messages or invalid JSON.
+     */
+    fun parseInputFocus(json: String): RemoteInputFocus? {
+        val trimmed = json.trim()
+        if (!trimmed.startsWith("{")) return null
+        val root = runCatching { JSONObject(trimmed) }.getOrNull() ?: return null
+        if (!root.optString("type", "").trim().equals("input_focus", ignoreCase = true)) {
+            return null
+        }
+        return parseInputFocusFields(root)
+    }
+
+    /**
+     * Parses optional focus info from a `POST /api/input` HTTP response body, supporting both
+     * a nested `"inputFocus"` object and a top-level `"type": "input_focus"` payload.
+     */
+    fun parseInputFocusFromResponse(json: String): RemoteInputFocus? {
+        val trimmed = json.trim()
+        if (!trimmed.startsWith("{")) return null
+        val root = runCatching { JSONObject(trimmed) }.getOrNull() ?: return null
+        if (root.optString("type", "").trim().equals("input_focus", ignoreCase = true)) {
+            return parseInputFocusFields(root)
+        }
+        val nested = root.optJSONObject("inputFocus") ?: return null
+        return parseInputFocusFields(nested)
+    }
+
+    private fun parseInputFocusFields(obj: JSONObject): RemoteInputFocus {
+        val focused = obj.optBoolean("focused", false)
+        val inputType = optNonBlankString(obj, "inputType")?.lowercase() ?: "text"
+        val placeholder = optNonBlankString(obj, "placeholder").orEmpty()
+        return RemoteInputFocus(
+            focused = focused,
+            inputType = inputType,
+            placeholder = placeholder,
+        )
+    }
 }
 
 /**
@@ -780,12 +828,15 @@ class RemoteReaderClient(
         if (bytes.isEmpty()) null else BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
     }
 
-    suspend fun sendInput(input: RemoteInput) = withContext(Dispatchers.IO) {
+    suspend fun sendInput(input: RemoteInput): RemoteInputFocus? = withContext(Dispatchers.IO) {
         val req = requestBuilder("/api/input")
             .post(jsonBody(input.toJson()))
             .build()
         http.newCall(req).execute().use { resp ->
             checkOk(resp, "Input")
+            val body = runCatching { HttpGuard.string(resp, HttpGuard.REMOTE_JSON_MAX, "input") }
+                .getOrDefault("")
+            if (body.isBlank()) null else RemoteReaderProtocol.parseInputFocusFromResponse(body)
         }
     }
 
@@ -1060,6 +1111,7 @@ class RemoteReaderClient(
         onOpen: () -> Unit,
         onFrame: (Bitmap) -> Unit,
         onClosed: (reason: String?) -> Unit,
+        onInputFocus: (RemoteInputFocus) -> Unit = {},
     ): RemoteStreamSession {
         val wsUrl = RemoteReaderProtocol.buildStreamUrl(
             baseUrl = base,
@@ -1081,6 +1133,11 @@ class RemoteReaderClient(
         val listener = object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
                 if (!closed.get()) onOpen()
+            }
+
+            override fun onMessage(webSocket: WebSocket, text: String) {
+                if (closed.get()) return
+                RemoteReaderProtocol.parseInputFocus(text)?.let(onInputFocus)
             }
 
             override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
