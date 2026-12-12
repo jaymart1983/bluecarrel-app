@@ -2362,58 +2362,65 @@ private fun SettingsSheet(
                     // One check when the page opens, like the Firmware page. Not
                     // subject to the once-a-day throttle: opening this page is
                     // someone asking, and the answer they get should be today's.
-                    LaunchedEffect(Unit) { onCheckAppUpdate() }
-                    // Android 8+ needs "install unknown apps" for this app before the
-                    // installer will open. The system screen is the only place to
-                    // grant it, and the install carries on when the user comes back.
-                    val allowInstalls = rememberLauncherForActivityResult(
-                        ActivityResultContracts.StartActivityForResult()
-                    ) { onResumeAppInstall() }
-                    LaunchedEffect(state.appInstallBlocked) {
-                        if (state.appInstallBlocked) {
-                            runCatching { allowInstalls.launch(ApkInstall.unknownSourcesIntent(context)) }
+                    if (dev.bluecarrel.app.BuildConfig.ENABLE_SELF_UPDATE) {
+                        LaunchedEffect(Unit) { onCheckAppUpdate() }
+                        // Android 8+ needs "install unknown apps" for this app before the
+                        // installer will open. The system screen is the only place to
+                        // grant it, and the install carries on when the user comes back.
+                        val allowInstalls = rememberLauncherForActivityResult(
+                            ActivityResultContracts.StartActivityForResult()
+                        ) { onResumeAppInstall() }
+                        LaunchedEffect(state.appInstallBlocked) {
+                            if (state.appInstallBlocked) {
+                                runCatching { allowInstalls.launch(ApkInstall.unknownSourcesIntent(context)) }
+                            }
                         }
-                    }
-                    val appProgress = state.appUpdate
-                    val latestApp = state.latestApp
-                    Text(
-                        buildString {
-                            append("Installed: ").append(dev.bluecarrel.app.BuildConfig.VERSION_NAME)
-                            append(" (code ").append(dev.bluecarrel.app.BuildConfig.VERSION_CODE).append(")\n")
-                            // A failed check never reads as a verdict: the note says
-                            // what went wrong instead of claiming "Up to date".
-                            append(
+                        val appProgress = state.appUpdate
+                        val latestApp = state.latestApp
+                        Text(
+                            buildString {
+                                append("Installed: ").append(dev.bluecarrel.app.BuildConfig.VERSION_NAME)
+                                append(" (code ").append(dev.bluecarrel.app.BuildConfig.VERSION_CODE).append(")\n")
+                                // A failed check never reads as a verdict: the note says
+                                // what went wrong instead of claiming "Up to date".
+                                append(
+                                    when {
+                                        appProgress != null -> appUpdateLabel(appProgress)
+                                        state.appChecking -> "Checking…"
+                                        state.appCheckNote != null -> state.appCheckNote
+                                        state.appUpdateAvailable && latestApp != null -> "${latestApp.version} available"
+                                        latestApp != null -> "Up to date"
+                                        else -> "Checking…"
+                                    }
+                                )
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                        )
+                        Button(
+                            onClick = onInstallApp,
+                            enabled = (state.appUpdateAvailable || appProgress?.phase == AppUpdatePhase.READY) &&
+                                appProgress?.phase != AppUpdatePhase.DOWNLOADING,
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Text(
                                 when {
-                                    appProgress != null -> appUpdateLabel(appProgress)
-                                    state.appChecking -> "Checking…"
-                                    state.appCheckNote != null -> state.appCheckNote
-                                    state.appUpdateAvailable && latestApp != null -> "${latestApp.version} available"
-                                    latestApp != null -> "Up to date"
-                                    else -> "Checking…"
+                                    appProgress?.phase == AppUpdatePhase.DOWNLOADING -> appUpdateLabel(appProgress)
+                                    appProgress?.phase == AppUpdatePhase.READY -> "Install ${appProgress.version}"
+                                    state.appUpdateAvailable && latestApp != null -> "Update to ${latestApp.version}"
+                                    else -> "Update"
                                 }
                             )
-                        },
-                        style = MaterialTheme.typography.bodySmall,
-                    )
-                    Button(
-                        onClick = onInstallApp,
-                        enabled = (state.appUpdateAvailable || appProgress?.phase == AppUpdatePhase.READY) &&
-                            appProgress?.phase != AppUpdatePhase.DOWNLOADING,
-                        modifier = Modifier.fillMaxWidth(),
-                    ) {
+                        }
                         Text(
-                            when {
-                                appProgress?.phase == AppUpdatePhase.DOWNLOADING -> appUpdateLabel(appProgress)
-                                appProgress?.phase == AppUpdatePhase.READY -> "Install ${appProgress.version}"
-                                state.appUpdateAvailable && latestApp != null -> "Update to ${latestApp.version}"
-                                else -> "Update"
-                            }
+                            "Android asks before installing.",
+                            style = MaterialTheme.typography.bodySmall,
+                        )
+                    } else {
+                        Text(
+                            "Installed: ${dev.bluecarrel.app.BuildConfig.VERSION_NAME} (code ${dev.bluecarrel.app.BuildConfig.VERSION_CODE})\nApp updates are managed by Google Play.",
+                            style = MaterialTheme.typography.bodySmall,
                         )
                     }
-                    Text(
-                        "Android asks before installing.",
-                        style = MaterialTheme.typography.bodySmall,
-                    )
                     HorizontalDivider()
                     Field("Update page", c.updatesUrl, error = httpsError(c.updatesUrl)) { c = c.copy(updatesUrl = it) }
                     Text(

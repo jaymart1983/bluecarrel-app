@@ -1,0 +1,194 @@
+name: Build & Publish Bluecarrel iOS (TestFlight)
+
+# Builds the SwiftUI + CoreBluetooth iOS companion app in ios/ on macos-latest (Xcode 26).
+#   - On pushes/PRs touching ios/**: runs an unsigned Simulator build check.
+#   - On workflow_dispatch (upload_testflight=true) or ios-v* tags: archives, signs with
+#     your Apple Distribution certificate + App Store Connect API key, and uploads to TestFlight.
+#
+# Required repository secrets for TestFlight uploads (Settings -> Secrets -> Actions):
+#   APPLE_TEAM_ID                 10-character Apple Developer Team ID
+#   ASC_KEY_ID                    App Store Connect API Key ID (App Manager role)
+#   ASC_ISSUER_ID                 App Store Connect API Issuer UUID
+#   ASC_PRIVATE_KEY_P8            Contents of AuthKey_<KEY_ID>.p8
+#   APPLE_DIST_CERT_P12_BASE64    Apple Distribution certificate (.p12), base64 encoded
+#   APPLE_DIST_CERT_PASSWORD      Password used when exporting the .p12 certificate
+#
+# See docs/store-publishing.md for step-by-step setup.
+
+on:
+  push:
+    branches: [security-v2, main]
+    paths:
+      - 'ios/**'
+      - '.github/workflows/ios-release.yml'
+    tags:
+      - 'ios-v*'
+  pull_request:
+    paths:
+      - 'ios/**'
+      - '.github/workflows/ios-release.yml'
+  workflow_dispatch:
+    inputs:
+      upload_testflight:
+        description: 'Archive, sign, and upload to App Store Connect / TestFlight'
+        type: boolean
+        default: true
+      build_number:
+        description: 'Optional CFBundleVersion override (defaults to GitHub run number)'
+        type: string
+        default: ''
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ios-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-ios:
+    runs-on: macos-latest
+    env:
+      SHOULD_UPLOAD: ${{ (github.event_name == 'workflow_dispatch' && inputs.upload_testflight) || startsWith(github.ref, 'refs/tags/ios-v') }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Show Xcode version & install XcodeGen
+        run: |
+          xcodebuild -version
+          brew install xcodegen
+
+      - name: Generate Xcode project
+        working-directory: ios
+        run: xcodegen generate
+
+      - name: Build for iOS Simulator (CI check)
+        if: env.SHOULD_UPLOAD != 'true'
+        working-directory: ios
+        run: |
+          xcodebuild build \
+            -project Bluecarrel.xcodeproj \
+            -scheme Bluecarrel \
+            -configuration Debug \
+            -destination 'generic/platform=iOS Simulator' \
+            CODE_SIGNING_ALLOWED=NO
+
+      - name: Validate Apple publishing secrets
+        if: env.SHOULD_UPLOAD == 'true'
+        env:
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          ASC_PRIVATE_KEY_P8: ${{ secrets.ASC_PRIVATE_KEY_P8 }}
+          APPLE_DIST_CERT_P12_BASE64: ${{ secrets.APPLE_DIST_CERT_P12_BASE64 }}
+          APPLE_DIST_CERT_PASSWORD: ${{ secrets.APPLE_DIST_CERT_PASSWORD }}
+        run: |
+          missing=()
+          [ -z "$APPLE_TEAM_ID" ] && missing+=(APPLE_TEAM_ID)
+          [ -z "$ASC_KEY_ID" ] && missing+=(ASC_KEY_ID)
+          [ -z "$ASC_ISSUER_ID" ] && missing+=(ASC_ISSUER_ID)
+          [ -z "$ASC_PRIVATE_KEY_P8" ] && missing+=(ASC_PRIVATE_KEY_P8)
+          [ -z "$APPLE_DIST_CERT_P12_BASE64" ] && missing+=(APPLE_DIST_CERT_P12_BASE64)
+          [ -z "$APPLE_DIST_CERT_PASSWORD" ] && missing+=(APPLE_DIST_CERT_PASSWORD)
+          if [ "${#missing[@]}" -gt 0 ]; then
+            echo "::error::Missing Apple signing/upload secret(s): ${missing[*]}. Follow docs/store-publishing.md to configure App Store Connect publishing."
+            exit 1
+          fi
+
+      - name: Install Apple Distribution certificate & ASC API key
+        if: env.SHOULD_UPLOAD == 'true'
+        env:
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_PRIVATE_KEY_P8: ${{ secrets.ASC_PRIVATE_KEY_P8 }}
+          APPLE_DIST_CERT_P12_BASE64: ${{ secrets.APPLE_DIST_CERT_P12_BASE64 }}
+          APPLE_DIST_CERT_PASSWORD: ${{ secrets.APPLE_DIST_CERT_PASSWORD }}
+        run: |
+          umask 077
+          mkdir -p "$RUNNER_TEMP/asc"
+          printf '%s\n' "$ASC_PRIVATE_KEY_P8" > "$RUNNER_TEMP/asc/AuthKey_${ASC_KEY_ID}.p8"
+          chmod 600 "$RUNNER_TEMP/asc/AuthKey_${ASC_KEY_ID}.p8"
+
+          cert_path="$RUNNER_TEMP/dist.p12"
+          printf '%s' "$APPLE_DIST_CERT_P12_BASE64" | tr -d '[:space:]' | base64 --decode > "$cert_path"
+
+          kc_path="$RUNNER_TEMP/bluecarrel-signing.keychain-db"
+          kc_pass="$(openssl rand -hex 24)"
+          security create-keychain -p "$kc_pass" "$kc_path"
+          security set-keychain-settings -lut 21600 "$kc_path"
+          security unlock-keychain -p "$kc_pass" "$kc_path"
+          security import "$cert_path" -P "$APPLE_DIST_CERT_PASSWORD" -A -t cert -f pkcs12 -k "$kc_path"
+          security set-key-partition-list -S apple-tool:,apple: -k "$kc_pass" "$kc_path"
+          security list-keychain -d user -s "$kc_path" login.keychain-db
+
+      - name: Archive & export signed IPA
+        if: env.SHOULD_UPLOAD == 'true'
+        working-directory: ios
+        env:
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          INPUT_BUILD_NUMBER: ${{ inputs.build_number }}
+        run: |
+          build_num="${INPUT_BUILD_NUMBER:-$GITHUB_RUN_NUMBER}"
+          auth_key="$RUNNER_TEMP/asc/AuthKey_${ASC_KEY_ID}.p8"
+
+          xcodebuild archive \
+            -project Bluecarrel.xcodeproj \
+            -scheme Bluecarrel \
+            -configuration Release \
+            -destination 'generic/platform=iOS' \
+            -archivePath "$RUNNER_TEMP/Bluecarrel.xcarchive" \
+            DEVELOPMENT_TEAM="$APPLE_TEAM_ID" \
+            CURRENT_PROJECT_VERSION="$build_num" \
+            -allowProvisioningUpdates \
+            -authenticationKeyPath "$auth_key" \
+            -authenticationKeyID "$ASC_KEY_ID" \
+            -authenticationKeyIssuerID "$ASC_ISSUER_ID"
+
+          cat > "$RUNNER_TEMP/ExportOptions.plist" <<EOF
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>method</key>
+            <string>app-store-connect</string>
+            <key>signingStyle</key>
+            <string>automatic</string>
+            <key>teamID</key>
+            <string>${APPLE_TEAM_ID}</string>
+            <key>uploadSymbols</key>
+            <true/>
+          </dict>
+          </plist>
+          EOF
+
+          xcodebuild -exportArchive \
+            -archivePath "$RUNNER_TEMP/Bluecarrel.xcarchive" \
+            -exportOptionsPlist "$RUNNER_TEMP/ExportOptions.plist" \
+            -exportPath "$RUNNER_TEMP/export" \
+            -allowProvisioningUpdates \
+            -authenticationKeyPath "$auth_key" \
+            -authenticationKeyID "$ASC_KEY_ID" \
+            -authenticationKeyIssuerID "$ASC_ISSUER_ID"
+
+      - name: Upload IPA to TestFlight / App Store Connect
+        if: env.SHOULD_UPLOAD == 'true'
+        env:
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+        run: |
+          ipa="$(ls -1 "$RUNNER_TEMP"/export/*.ipa | head -n1)"
+          test -s "$ipa"
+          mkdir -p "$HOME/.appstoreconnect/private_keys"
+          cp "$RUNNER_TEMP/asc/AuthKey_${ASC_KEY_ID}.p8" "$HOME/.appstoreconnect/private_keys/AuthKey_${ASC_KEY_ID}.p8"
+          xcrun altool --upload-app \
+            -f "$ipa" \
+            -t ios \
+            --apiKey "$ASC_KEY_ID" \
+            --apiIssuer "$ASC_ISSUER_ID"
+
+      - name: Clean up signing keychain & keys
+        if: always()
+        run: |
+          security delete-keychain "$RUNNER_TEMP/bluecarrel-signing.keychain-db" 2>/dev/null || true
+          rm -rf "$RUNNER_TEMP/asc" "$RUNNER_TEMP/dist.p12" "$HOME/.appstoreconnect/private_keys"
