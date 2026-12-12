@@ -66,6 +66,7 @@ fun BookReaderScreen(
     syncedProgress: Progress?,
     darkMode: Boolean,
     fontSizeSp: Int,
+    lcpContentKey: ByteArray? = null,
     onToggleDarkMode: (Boolean) -> Unit,
     onFontSizeChange: (Int) -> Unit,
     onProgressChanged: (spine: Int, spineCount: Int, spineFrac: Float, overallPercent: Float, immediate: Boolean) -> Unit,
@@ -88,7 +89,7 @@ fun BookReaderScreen(
 
     LaunchedEffect(epubFile.absolutePath) {
         val loaded = withContext(Dispatchers.IO) {
-            runCatching { EpubBook.open(epubFile) }
+            runCatching { EpubBook.open(epubFile, lcpContentKey = lcpContentKey) }
         }
         loaded.onSuccess { opened ->
             epub = opened

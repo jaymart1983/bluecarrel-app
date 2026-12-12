@@ -46,27 +46,38 @@ data class Book(
      * Empty for feeds that omit it and for sidecars written before this existed.
      */
     val updated: String = "",
+    /** Amazon ASIN (preferred canonical progress key when present). */
+    val asin: String = "",
+    /** ISBN-13 or ISBN-10 fallback canonical progress key. */
+    val isbn: String = "",
+    /** Origin source id ("cwa", "local", or a [BookSourceConfig.id]). */
+    val sourceId: String = "cwa",
+    /** Origin source type ("CWA", "LOCAL", "OPDS", "DROPBOX", "ONEDRIVE", "GOOGLE_DRIVE", "SAF_FOLDER", "KOBO"). */
+    val sourceType: String = "CWA",
+    /** True when protected with Readium LCP (ISO/IEC 23078-2). */
+    val isLcp: Boolean = false,
+    /** Human-readable DRM status badge (empty when DRM-free). */
+    val drmLabel: String = "",
+    /** Kobo entitlement UUID for Kobo download/progress sync. */
+    val koboEntitlementId: String = "",
 ) {
     /**
-     * The kosync document key that survives Calibre rewriting the file.
-     *
-     * kosync stores progress under ANY document string (CWA kosync.py:
-     * `KOSyncProgress.document == document`, keys must be non-empty, colon-free,
-     * <= 255 chars). The content hash KOReader uses is only needed for CWA to
-     * link a row to a library book in its web UI. Keyed by hash alone, every
-     * metadata edit, cover swap or baseline re-encode moved the key and orphaned
-     * the position; Calibre's book UUID does not move.
-     *
-     * CWA publishes it as the OPDS entry id, `urn:uuid:<uuid>`. The prefix is
-     * stripped because colons are reserved. Null for feeds that do not use the
-     * UUID form (and sidecars from them), which then fall back to the hash.
+     * Canonical kosync-safe reading progress key that survives metadata edits:
+     *   1. ASIN (unique per book across editions & stores)
+     *   2. ISBN-13 / ISBN-10
+     *   3. Calibre UUID (from `urn:uuid:<uuid>`)
+     * Null when none of those exist, falling back to `KoreaderHash`.
      */
     val progressKey: String?
-        get() {
-            if (!id.startsWith("urn:uuid:")) return null
-            val uuid = id.removePrefix("urn:uuid:").trim()
-            return uuid.takeIf { it.isNotEmpty() && !it.contains(':') && it.length <= 255 }
-        }
+        get() = BookIdentity.canonicalKey(
+            asin = asin,
+            isbn = isbn,
+            calibreUuid = id.takeIf { it.startsWith("urn:uuid:") },
+        )
+
+    /** True when this book originated outside Calibre-Web Automated and can be uploaded to CWA. */
+    val isNonCwaSource: Boolean
+        get() = sourceType != "CWA" && !id.startsWith("urn:uuid:")
 
     /** "Foundation #2" — or an empty string when the book is not in a series. */
     val seriesLabel: String

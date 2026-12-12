@@ -221,6 +221,13 @@ class BookStore(private val context: Context) {
         put("series", book.series)
         put("updated", book.updated)
         put("series_index", book.seriesIndex)
+        put("asin", book.asin)
+        put("isbn", book.isbn)
+        put("source_id", book.sourceId)
+        put("source_type", book.sourceType)
+        put("is_lcp", book.isLcp)
+        put("drm_label", book.drmLabel)
+        put("kobo_entitlement_id", book.koboEntitlementId)
     }
 
     private fun fromJson(j: JSONObject, filename: String): Book {
@@ -246,6 +253,13 @@ class BookStore(private val context: Context) {
             series = j.optString("series"),
             seriesIndex = j.optDouble("series_index", 0.0),
             updated = j.optString("updated"),
+            asin = j.optString("asin"),
+            isbn = j.optString("isbn"),
+            sourceId = j.optString("source_id").ifBlank { "cwa" },
+            sourceType = j.optString("source_type").ifBlank { "CWA" },
+            isLcp = j.optBoolean("is_lcp", false),
+            drmLabel = j.optString("drm_label"),
+            koboEntitlementId = j.optString("kobo_entitlement_id"),
         )
     }
 

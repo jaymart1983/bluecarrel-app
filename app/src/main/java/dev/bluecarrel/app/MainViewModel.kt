@@ -429,6 +429,30 @@ data class UiState(
     val usbFlashError: Boolean = false,
     /** True while handing off Bluetooth pairing to the reader over USB-C. */
     val usbPairingInProgress: Boolean = false,
+    /** Configured external book sources (OPDS 1.2/2.0, Cloud folders, SAF, Kobo). */
+    val bookSources: List<BookSourceConfig> = emptyList(),
+    /** Selected Store source: "cwa" for Calibre-Web Automated or a [BookSourceConfig.id]. */
+    val activeStoreSourceId: String = "cwa",
+    /** Books currently displayed from a non-CWA Store source. */
+    val externalBooks: List<Book> = emptyList(),
+    /** Navigable shelves/categories for an active OPDS 1.2/2.0 source. */
+    val externalNav: List<OpdsNavLink> = emptyList(),
+    /** Breadcrumb stack of OPDS URLs visited in the current external source. */
+    val externalNavStack: List<String> = emptyList(),
+    /** Current title of the active OPDS feed/folder. */
+    val externalFeedTitle: String = "",
+    /** Optional next-page URL for paginated OPDS catalogs. */
+    val externalNextUrl: String? = null,
+    /** Optional search URL template for OPDS catalogs. */
+    val externalSearchTemplate: String? = null,
+    /** True while loading or searching an external source. */
+    val externalLoading: Boolean = false,
+    /** Last error message from an external source, or null. */
+    val externalError: String? = null,
+    /** Non-null when waiting for the user to enter a Readium LCP passphrase. */
+    val pendingLcpUnlock: PendingLcpUnlock? = null,
+    /** Pending OAuth URL to open in a browser / Custom Tab, or null. */
+    val pendingOAuthUrl: String? = null,
 
     /**
      * The newest published build of THIS APP, as the last check saw it. Restored
@@ -519,6 +543,24 @@ data class UiState(
      */
     val awaitingSaveHostPrompt: Boolean get() = device?.state == "save_host_prompt"
 }
+
+/** Prompts the user for a Readium LCP passphrase to unlock an imported or OPDS-fetched book. */
+data class PendingLcpUnlock(
+    val title: String,
+    val bookFilename: String,
+    val license: ReadiumLcp.LicenseDocument,
+    val book: Book,
+    val localEpubFile: File? = null,
+    val error: String? = null,
+)
+
+private data class PendingOAuthSession(
+    val sourceId: String,
+    val type: BookSourceType,
+    val clientId: String,
+    val codeVerifier: String,
+    val state: String,
+)
 
 class MainViewModel(app: Application) : AndroidViewModel(app) {
 
@@ -621,6 +663,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         /** `about` features: the reader takes and lists `calibre_uuid`; it sends a book back. */
         const val BOOK_UUID = "book_uuid"
         const val BOOK_DOWNLOAD = "book_download"
+        const val LCP_FEATURE = "lcp"
         /** Calibre downloads at once while relinking reader books. */
         const val RELINK_PARALLEL = 2
         /** After an upload to Calibre, how often and how long to look for the imported book. */
@@ -642,6 +685,11 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     private val lastSyncStore = LastSyncStore(app)
     private val darkModeSent = DarkModeSentStore(app)
     private val readerProgress = ReaderProgressStore(File(app.filesDir, "app-progress"))
+    private val bookSourceStore = BookSourceStore(File(app.filesDir, "book-sources.json"))
+    private val localProgressStore = LocalProgressStore(File(app.filesDir, "local-progress.json"))
+    private val lcpLicenseStore = LcpLicenseStore(File(app.filesDir, "lcp-licenses.json"))
+    /** Pending OAuth 2.0 PKCE session: (sourceId, type, clientId, codeVerifier, state). */
+    private var pendingOAuthSession: PendingOAuthSession? = null
     /** Declared with the other stores, above init: init reads the cached app-update check. */
     private val appUpdates = AppUpdateStore(app)
 
@@ -669,6 +717,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         .readTimeout(60, TimeUnit.SECONDS)
         .writeTimeout(120, TimeUnit.SECONDS)
         .build()
+
+    private val metadataLookup by lazy { PublicMetadataLookup(http) }
 
     private val ble = BleClient(app)
 
@@ -860,6 +910,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             // whatever changed in the meantime.
             val config = settings.config.first()
             val storedName = runCatching { pairingStore.deviceName.first() }.getOrDefault("")
+            val sources = withContext(Dispatchers.IO) { bookSourceStore.list() }
+            val defaultSourceId = if (config.serverConfigured || sources.isEmpty()) "cwa" else sources.first().id
             _state.value = _state.value.copy(
                 config = config,
                 deviceName = storedName,
@@ -867,6 +919,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 pairing = if (identity != null) PairingState.TRUSTED else PairingState.UNPAIRED,
                 hasStoredPairing = identity != null,
                 storedHostId = identity?.hostId,
+                bookSources = sources,
+                activeStoreSourceId = defaultSourceId,
             )
             // Unless a sync has already finished since launch.
             runCatching { lastSyncStore.load() }.getOrNull()?.let { saved ->
@@ -877,7 +931,11 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             // which is precisely the launch where an offline library is the
             // point. refresh() also calls this, to pick up reading progress.
             loadLibrary()
-            refresh()
+            if (defaultSourceId == "cwa") {
+                refresh()
+            } else {
+                browseExternalSource()
+            }
             // A phone the reader already trusts reconnects silently. Asking for
             // the six-digit code again on every launch would make the trusted
             // host pointless, so this is attempted before the user touches
@@ -2213,7 +2271,19 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
         // Every lookup at once, PREFETCH_PARALLEL in flight: two round trips per
         // book through Cloudflare, one after another, was most of a sync.
-        val remotes: Map<String, Progress?> = if (kosync == null || candidates.isEmpty()) emptyMap() else {
+        // When CWA kosync is not configured, fall back to Bluecarrel's standalone
+        // kosync-format LocalProgressStore (merged with any connected cloud folder's
+        // `.bluecarrel-progress.json`).
+        val remotes: Map<String, Progress?> = if (candidates.isEmpty()) emptyMap() else if (kosync == null) {
+            syncCloudFolderProgressIfNeeded()
+            candidates.associate { cand ->
+                cand.filename to localProgressStore.get(
+                    cand.local.progressKey,
+                    cand.hash,
+                    cand.filename,
+                )
+            }
+        } else {
             traced<Map<String, Progress?>>("kosync lookups", note = { "${candidates.size} books, $unchanged unchanged" }) {
                 coroutineScope {
                     candidates.chunked(PREFETCH_PARALLEL).flatMap { chunk ->
@@ -2233,6 +2303,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         var skippedOlder = 0
         var skippedNotAhead = 0
         val puts = mutableListOf<Pair<Candidate, PositionSyncPlanner.ServerPush>>()
+        val localPuts = mutableListOf<Pair<Candidate, PositionSyncPlanner.ServerPush>>()
         val pulls = mutableMapOf<String, JSONObject>()
         val settledNow = mutableListOf<Candidate>()
         for (cand in candidates) {
@@ -2271,14 +2342,47 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 }
             }
 
-            if (decision.pushToServer != null && kosync != null && cand.hash != null) {
-                puts += cand to decision.pushToServer
+            if (decision.pushToServer != null) {
+                if (kosync != null && cand.hash != null) {
+                    puts += cand to decision.pushToServer
+                } else {
+                    localPuts += cand to decision.pushToServer
+                }
             } else {
                 settledNow += cand
             }
         }
 
         var written = 0
+        if (localPuts.isNotEmpty()) {
+            for ((cand, push) in localPuts) {
+                val docKey = cand.local.progressKey ?: cand.hash ?: cand.filename
+                val payload = JSONObject().apply {
+                    put("src", push.source)
+                    put("pos", push.location)
+                    put("set_at", push.setAt)
+                    put("pct", push.percent.toDouble())
+                    if (push.spine != null && push.spineCount != null && push.spineCount > 0) {
+                        put("spine", push.spine)
+                        put("spine_frac", (push.spineFrac ?: 0f).toDouble())
+                        put("spine_n", push.spineCount)
+                    }
+                }.toString()
+                localProgressStore.put(
+                    documentKey = docKey,
+                    percentage = push.percent,
+                    device = if (push.source == "app") phoneName else deviceName,
+                    rawProgress = payload,
+                    timestampSec = push.setAt.takeIf { it > 0L } ?: nowSec,
+                )
+                if (cand.local.koboEntitlementId.isNotBlank()) {
+                    pushKoboProgressIfConfigured(cand.local, push.percent)
+                }
+                written++
+                settledNow += cand
+            }
+            syncCloudFolderProgressIfNeeded()
+        }
         if (kosync != null && puts.isNotEmpty()) {
             val landed = traced<List<Candidate>>("kosync puts", note = { "${it.size} of ${puts.size} written" }) {
                 coroutineScope {
@@ -2588,7 +2692,13 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         }
         // filename -> the server's position, for each book that could be hashed.
         // PREFETCH_PARALLEL lookups at a time, not one book after another.
-        val fetched: Map<String, Progress?> = if (!canSync || saved.isEmpty()) emptyMap() else {
+        val fetched: Map<String, Progress?> = if (saved.isEmpty()) emptyMap() else if (!canSync) {
+            withContext(Dispatchers.IO) {
+                saved.associate { book ->
+                    book.filename to localProgressStore.get(book.progressKey, heartbeatHash(book), book.filename)
+                }
+            }
+        } else {
             val deviceName = kosyncDeviceName()
             val deviceId = kosyncDeviceId()
             traced<Map<String, Progress?>>("shelf progress", note = { "${saved.size} books" }) {
@@ -4249,10 +4359,36 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             }
 
             val c = _state.value.config
-            if (c.username.isBlank() || !c.serverConfigured) return@launch
+            val docKey = book.progressKey ?: heartbeatHash(book) ?: book.filename
+            val rawKosync = JSONObject().apply {
+                put("src", "app")
+                put("pos", "")
+                put("set_at", nowSec)
+                put("pct", clampedPct.toDouble())
+                if (spine >= 0 && spineCount > 0) {
+                    put("spine", spine)
+                    put("spine_frac", clampedFrac.toDouble())
+                    put("spine_n", spineCount)
+                }
+            }.toString()
+            withContext(Dispatchers.IO) {
+                localProgressStore.put(
+                    documentKey = docKey,
+                    percentage = clampedPct,
+                    device = phoneDisplayName(getApplication()),
+                    rawProgress = rawKosync,
+                    timestampSec = nowSec,
+                )
+            }
             val nowMs = System.currentTimeMillis()
             if (!immediate && nowMs - lastAppReaderSyncAt < APP_READER_SYNC_MS) return@launch
             lastAppReaderSyncAt = nowMs
+
+            if (c.username.isBlank() || !c.serverConfigured) {
+                if (book.koboEntitlementId.isNotBlank()) pushKoboProgressIfConfigured(book, clampedPct)
+                syncCloudFolderProgressIfNeeded()
+                return@launch
+            }
 
             runCatching {
                 val hash = heartbeatHash(book) ?: return@runCatching
@@ -4383,6 +4519,13 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 replaceOnSend.forget(deviceId, row.book.filename)
                 listingAdd(row.book.filename)
                 bookOpenDeferredAt = 0L
+                // If this EPUB is Readium LCP-protected and we have its unlocked content key,
+                // hand the key + rights window to the X4 Pro's NVS over Security v2 BLE.
+                lcpLicenseStore.get(row.book.filename)?.let { lic ->
+                    if (readerHasFeature(LCP_FEATURE)) {
+                        runCatching { ble.sendLcpLicense(lic) }
+                    }
+                }
                 // Applied with the book: no longer owed. Otherwise the position
                 // sync that follows the send delivers it.
                 if (positionStamp > 0L && r.positionApplied) {
@@ -6542,6 +6685,681 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             _state.value.usbPairingInProgress ||
             // The reader reboots mid-install; the watch must outlive the dropped link.
             _state.value.firmwareProgress?.phase == FirmwarePhase.INSTALLING
+
+    // =========================================================================
+    // Multi-source books: Generic OPDS 1.2/2.0, Cloud Folders, SAF, Send-To,
+    // Readium LCP, Kobo Sync, standalone metadata/progress, and "Add to CWA"
+    // =========================================================================
+
+    /** Returns the unlocked Readium LCP content key bytes for [filename], if any. */
+    fun lcpKeyForBook(filename: String): ByteArray? =
+        lcpLicenseStore.get(filename)?.takeIf { !it.isExpired() }?.contentKeyBytes()
+
+    fun addBookSource(config: BookSourceConfig) = viewModelScope.launch {
+        val updated = withContext(Dispatchers.IO) { bookSourceStore.upsert(config) }
+        _state.update { s ->
+            val nextActive = if (!s.config.serverConfigured && s.activeStoreSourceId == "cwa") config.id else s.activeStoreSourceId
+            s.copy(
+                bookSources = updated,
+                activeStoreSourceId = nextActive,
+                message = "Saved source \"${config.name}\"",
+            )
+        }
+        if (_state.value.activeStoreSourceId == config.id) {
+            browseExternalSource()
+        }
+    }
+
+    fun removeBookSource(sourceId: String) = viewModelScope.launch {
+        val updated = withContext(Dispatchers.IO) { bookSourceStore.remove(sourceId) }
+        _state.update { s ->
+            val nextActive = if (s.activeStoreSourceId == sourceId) {
+                if (s.config.serverConfigured || updated.isEmpty()) "cwa" else updated.first().id
+            } else s.activeStoreSourceId
+            s.copy(
+                bookSources = updated,
+                activeStoreSourceId = nextActive,
+                externalBooks = if (s.activeStoreSourceId == sourceId) emptyList() else s.externalBooks,
+                externalNav = if (s.activeStoreSourceId == sourceId) emptyList() else s.externalNav,
+                externalNavStack = if (s.activeStoreSourceId == sourceId) emptyList() else s.externalNavStack,
+                message = "Removed book source",
+            )
+        }
+        if (_state.value.activeStoreSourceId != "cwa") browseExternalSource()
+    }
+
+    fun selectStoreSource(sourceId: String) {
+        if (_state.value.activeStoreSourceId == sourceId && sourceId != "cwa" && _state.value.externalBooks.isNotEmpty()) return
+        _state.update {
+            it.copy(
+                activeStoreSourceId = sourceId,
+                externalBooks = emptyList(),
+                externalNav = emptyList(),
+                externalNavStack = emptyList(),
+                externalFeedTitle = "",
+                externalNextUrl = null,
+                externalSearchTemplate = null,
+                externalError = null,
+            )
+        }
+        if (sourceId == "cwa") {
+            refresh()
+        } else {
+            browseExternalSource()
+        }
+    }
+
+    fun browseExternalSource(navUrl: String? = null, pushBreadcrumb: Boolean = false) = viewModelScope.launch {
+        val srcId = _state.value.activeStoreSourceId
+        val src = _state.value.bookSources.firstOrNull { it.id == srcId } ?: return@launch
+        _state.update { it.copy(externalLoading = true, externalError = null) }
+        try {
+            when (src.type) {
+                BookSourceType.OPDS -> {
+                    val targetUrl = navUrl ?: src.url
+                    val page = GenericOpdsClient(http, src).fetch(targetUrl)
+                    _state.update { s ->
+                        val nextStack = if (pushBreadcrumb && navUrl != null) s.externalNavStack + navUrl
+                        else if (navUrl == null) listOf(src.url) else s.externalNavStack
+                        s.copy(
+                            externalBooks = page.books,
+                            externalNav = page.navigation,
+                            externalNavStack = nextStack,
+                            externalFeedTitle = page.title.ifBlank { src.name },
+                            externalNextUrl = page.nextUrl,
+                            externalSearchTemplate = page.searchUrlTemplate ?: s.externalSearchTemplate,
+                            externalLoading = false,
+                            externalError = null,
+                        )
+                    }
+                }
+                BookSourceType.DROPBOX, BookSourceType.ONEDRIVE, BookSourceType.GOOGLE_DRIVE, BookSourceType.SAF_FOLDER -> {
+                    val client = CloudFolderClient(getApplication(), http, src)
+                    val res = client.listAndIndexBooks(
+                        metadataLookup = metadataLookup,
+                        enrichMissing = !_state.value.config.serverConfigured,
+                    )
+                    if (!_state.value.config.serverConfigured) {
+                        client.syncProgressJson(localProgressStore)
+                    }
+                    _state.update {
+                        it.copy(
+                            externalBooks = res.books,
+                            externalNav = emptyList(),
+                            externalNavStack = emptyList(),
+                            externalFeedTitle = src.name,
+                            externalNextUrl = null,
+                            externalSearchTemplate = null,
+                            externalLoading = false,
+                            externalError = null,
+                        )
+                    }
+                }
+                BookSourceType.KOBO -> {
+                    val kobo = KoboClient(http, src)
+                    var activeSrc = src
+                    val sync = try {
+                        kobo.syncLibrary(activeSrc.secret, activeSrc.syncToken)
+                    } catch (e: Exception) {
+                        if (activeSrc.refreshToken.isNotBlank()) {
+                            val tokens = kobo.refreshAuth()
+                            activeSrc = activeSrc.copy(
+                                secret = tokens.accessToken,
+                                refreshToken = tokens.refreshToken,
+                                userKey = tokens.userKey,
+                            )
+                            withContext(Dispatchers.IO) { bookSourceStore.upsert(activeSrc) }
+                            kobo.syncLibrary(activeSrc.secret, activeSrc.syncToken)
+                        } else throw e
+                    }
+                    if (sync.nextSyncToken != activeSrc.syncToken) {
+                        val saved = withContext(Dispatchers.IO) {
+                            bookSourceStore.upsert(activeSrc.copy(syncToken = sync.nextSyncToken))
+                        }
+                        _state.update { it.copy(bookSources = saved) }
+                    }
+                    // Merge Kobo reading states into standalone progress store when CWA isn't set.
+                    if (!_state.value.config.serverConfigured) {
+                        for (b in sync.books) {
+                            val pct = sync.readingStates[b.koboEntitlementId] ?: continue
+                            val docKey = b.progressKey ?: b.id
+                            localProgressStore.put(
+                                documentKey = docKey,
+                                percentage = pct,
+                                device = "Kobo",
+                                rawProgress = JSONObject().put("src", "kobo").put("pct", pct.toDouble()).toString(),
+                            )
+                        }
+                    }
+                    _state.update {
+                        it.copy(
+                            externalBooks = sync.books,
+                            externalNav = emptyList(),
+                            externalNavStack = emptyList(),
+                            externalFeedTitle = src.name,
+                            externalNextUrl = null,
+                            externalSearchTemplate = null,
+                            externalLoading = false,
+                            externalError = null,
+                        )
+                    }
+                }
+            }
+        } catch (e: Exception) {
+            _state.update {
+                it.copy(
+                    externalLoading = false,
+                    externalError = e.message ?: "Could not load ${src.name}",
+                )
+            }
+        }
+    }
+
+    fun navigateExternalBack() {
+        val stack = _state.value.externalNavStack
+        if (stack.size <= 1) return
+        val parentStack = stack.dropLast(1)
+        _state.update { it.copy(externalNavStack = parentStack) }
+        browseExternalSource(parentStack.last(), pushBreadcrumb = false)
+    }
+
+    fun searchExternalSource(query: String) = viewModelScope.launch {
+        val q = query.trim()
+        if (q.isEmpty()) {
+            browseExternalSource()
+            return@launch
+        }
+        val src = _state.value.bookSources.firstOrNull { it.id == _state.value.activeStoreSourceId } ?: return@launch
+        if (src.type == BookSourceType.OPDS) {
+            val tmpl = _state.value.externalSearchTemplate
+            if (tmpl != null) {
+                _state.update { it.copy(externalLoading = true, externalError = null) }
+                runCatching { GenericOpdsClient(http, src).search(tmpl, q) }.fold(
+                    onSuccess = { page ->
+                        _state.update {
+                            it.copy(
+                                externalBooks = page.books,
+                                externalNav = page.navigation,
+                                externalFeedTitle = "Search: $q",
+                                externalNextUrl = page.nextUrl,
+                                externalLoading = false,
+                            )
+                        }
+                    },
+                    onFailure = { e ->
+                        _state.update { it.copy(externalLoading = false, externalError = e.message) }
+                    },
+                )
+                return@launch
+            }
+        }
+        // Fallback local filter on loaded external list (Cloud folders / Kobo / OPDS without OpenSearch)
+        _state.update { s ->
+            s.copy(
+                externalBooks = s.externalBooks.filter {
+                    it.title.contains(q, ignoreCase = true) || it.author.contains(q, ignoreCase = true)
+                }
+            )
+        }
+    }
+
+    /** Downloads a book from an OPDS, Cloud Folder, SAF, or Kobo source onto the shelf and queues for X4 Pro. */
+    fun downloadExternalBook(book: Book) = viewModelScope.launch {
+        if (book.drmLabel.startsWith("Kobo DRM") || book.drmLabel.startsWith("Adobe DRM")) {
+            _state.update { it.copy(message = "${book.drmLabel} — cannot transfer to X4 Pro") }
+            return@launch
+        }
+        val src = _state.value.bookSources.firstOrNull { it.id == book.sourceId }
+        val owner = "ext:${book.filename}"
+        showTransfer(TransferProgress("Downloading \"${book.title}\"", 0, book.sizeBytes, owner = owner))
+        try {
+            val target = books.fileFor(book)
+            if (book.format.equals("lcpl", ignoreCase = true) ||
+                book.downloadUrl?.endsWith(".lcpl", ignoreCase = true) == true
+            ) {
+                // Download .lcpl license JSON and prompt for passphrase before downloading encrypted EPUB
+                val url = book.downloadUrl ?: error("Missing LCP license URL")
+                val tmpLcpl = File(getApplication<Application>().cacheDir, "lcp-${System.nanoTime()}.lcpl")
+                try {
+                    if (src != null && src.type == BookSourceType.OPDS) {
+                        GenericOpdsClient(http, src).download(url, tmpLcpl)
+                    } else {
+                        GenericOpdsClient(http, BookSourceConfig(name = "LCP", type = BookSourceType.OPDS, url = url))
+                            .download(url, tmpLcpl)
+                    }
+                    val lic = ReadiumLcp.parseLicense(tmpLcpl.readText())
+                    _state.update {
+                        it.copy(
+                            pendingLcpUnlock = PendingLcpUnlock(
+                                title = book.title,
+                                bookFilename = book.filename,
+                                license = lic,
+                                book = book.copy(isLcp = true, drmLabel = "Readium LCP"),
+                            )
+                        )
+                    }
+                } finally {
+                    tmpLcpl.delete()
+                }
+                return@launch
+            }
+
+            when (src?.type) {
+                BookSourceType.DROPBOX, BookSourceType.ONEDRIVE, BookSourceType.GOOGLE_DRIVE, BookSourceType.SAF_FOLDER -> {
+                    val ref = book.downloadUrl ?: error("Missing cloud file reference")
+                    CloudFolderClient(getApplication(), http, src).downloadBook(ref, target)
+                }
+                BookSourceType.KOBO -> {
+                    KoboClient(http, src).downloadBook(book, target)
+                }
+                else -> {
+                    val url = book.downloadUrl ?: error("Missing book download URL")
+                    val opdsCfg = src ?: BookSourceConfig(name = "OPDS", type = BookSourceType.OPDS, url = url)
+                    GenericOpdsClient(http, opdsCfg).download(url, target) { got, total ->
+                        if (total > 0) showTransfer(TransferProgress("Downloading \"${book.title}\"", got, total, owner = owner))
+                    }
+                }
+            }
+
+            finalizeImportedEpub(target, seedBook = book, originSource = src)
+        } catch (e: Exception) {
+            _state.update { it.copy(message = "Download failed: ${e.message ?: "unknown error"}") }
+        } finally {
+            endTransfer(owner)
+        }
+    }
+
+    /** Handles Android `ACTION_VIEW`, `ACTION_SEND`, `ACTION_SEND_MULTIPLE`, and `bluecarrel://oauth/callback`. */
+    fun handleIncomingIntent(intent: Intent) {
+        val data = intent.data
+        if (data != null && data.scheme == "bluecarrel" && data.host == "oauth") {
+            completeCloudOAuth(data)
+            return
+        }
+        when (intent.action) {
+            Intent.ACTION_VIEW -> data?.let { importLocalUri(it) }
+            Intent.ACTION_SEND -> {
+                @Suppress("DEPRECATION")
+                val uri = intent.getParcelableExtra<Uri>(Intent.EXTRA_STREAM) ?: data
+                uri?.let { importLocalUri(it) }
+            }
+            Intent.ACTION_SEND_MULTIPLE -> {
+                @Suppress("DEPRECATION")
+                val uris = intent.getParcelableArrayListExtra<Uri>(Intent.EXTRA_STREAM).orEmpty()
+                for (u in uris) importLocalUri(u)
+            }
+        }
+    }
+
+    /** Imports a local `.epub` or `.lcpl` URI (from Send-To, Open-With, or the Library Import picker). */
+    fun importLocalUri(uri: Uri) = viewModelScope.launch {
+        val app = getApplication<Application>()
+        val displayName = resolveUriDisplayName(app, uri)
+        val owner = "import:$displayName"
+        showTransfer(TransferProgress("Importing $displayName", 0, 0, owner = owner))
+        try {
+            val isLcpl = displayName.endsWith(".lcpl", ignoreCase = true) ||
+                app.contentResolver.getType(uri)?.contains("lcp.license", ignoreCase = true) == true
+
+            if (isLcpl) {
+                val jsonText = withContext(Dispatchers.IO) {
+                    app.contentResolver.openInputStream(uri)?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }
+                } ?: error("Could not read .lcpl license file")
+                val lic = ReadiumLcp.parseLicense(jsonText)
+                val title = displayName.removeSuffix(".lcpl").removeSuffix(".LCPL").ifBlank { "LCP Book" }
+                val fname = GenericOpdsClient.safeFilenameFor(title, "", "epub")
+                _state.update {
+                    it.copy(
+                        pendingLcpUnlock = PendingLcpUnlock(
+                            title = title,
+                            bookFilename = fname,
+                            license = lic,
+                            book = Book(
+                                id = lic.id,
+                                title = title,
+                                author = "Unknown",
+                                downloadUrl = lic.publicationHref,
+                                coverUrl = null,
+                                filename = fname,
+                                format = "epub",
+                                sourceId = "local",
+                                sourceType = "LOCAL",
+                                isLcp = true,
+                                drmLabel = "Readium LCP",
+                            ),
+                        )
+                    )
+                }
+                return@launch
+            }
+
+            val cleanName = (if (displayName.endsWith(".epub", ignoreCase = true)) displayName else "$displayName.epub")
+                .replace(Regex("[/\\\\:*?\"<>|]+"), "_")
+            val target = File(File(app.filesDir, "books").apply { mkdirs() }, cleanName)
+            withContext(Dispatchers.IO) {
+                app.contentResolver.openInputStream(uri)?.use { input ->
+                    target.outputStream().use { input.copyTo(it) }
+                } ?: error("Could not open selected file")
+            }
+            finalizeImportedEpub(
+                file = target,
+                seedBook = Book(
+                    id = cleanName,
+                    title = cleanName.removeSuffix(".epub"),
+                    author = "Unknown",
+                    downloadUrl = null,
+                    coverUrl = null,
+                    filename = cleanName,
+                    sourceId = "local",
+                    sourceType = "LOCAL",
+                ),
+                originSource = null,
+            )
+        } catch (e: Exception) {
+            _state.update { it.copy(message = "Import failed: ${e.message ?: "unsupported file"}") }
+        } finally {
+            endTransfer(owner)
+        }
+    }
+
+    /**
+     * Reads OPF metadata from [file], enriches via Open Library / Google Books and writes
+     * metadata + ASIN/ISBN straight into the EPUB when CWA is not connected, caches any
+     * embedded cover, checks for embedded Readium LCP licenses, and refreshes Library + BLE sync.
+     */
+    private suspend fun finalizeImportedEpub(
+        file: File,
+        seedBook: Book,
+        originSource: BookSourceConfig?,
+    ) {
+        val cwaConnected = _state.value.config.serverConfigured
+        var meta = withContext(Dispatchers.IO) { EpubMetadataIO.read(file, includeCoverBytes = true) }
+            ?: EpubMetadata(title = seedBook.title, author = seedBook.author)
+
+        var coverUrl = seedBook.coverUrl
+        if (!cwaConnected && !meta.isLcpProtected) {
+            // Standalone mode: Bluecarrel is the source of truth for metadata & ASIN/ISBN progress key.
+            val enriched = runCatching { metadataLookup.enrich(meta) }.getOrNull()
+            if (enriched != null) {
+                val merged = meta.fillMissingFrom(enriched.metadata)
+                if (merged != meta) {
+                    withContext(Dispatchers.IO) { EpubMetadataIO.writeMetadata(file, merged) }
+                    meta = merged
+                }
+                if (coverUrl == null) coverUrl = enriched.coverUrl
+            }
+        }
+
+        // Seed embedded EPUB cover into CoverCache so Library & X4 Pro thumbnails render immediately.
+        meta.coverBytes?.let { bytes ->
+            val syntheticUrl = "local://cover/${file.name}"
+            withContext(Dispatchers.IO) { covers.putLocal(syntheticUrl, bytes) }
+            if (coverUrl == null) coverUrl = syntheticUrl
+        }
+
+        val finalBook = seedBook.copy(
+            id = BookIdentity.canonicalKey(meta.asin, meta.isbn, meta.calibreUuid) ?: seedBook.id,
+            title = meta.title.ifBlank { seedBook.title },
+            author = meta.author.ifBlank { seedBook.author.ifBlank { "Unknown" } },
+            coverUrl = coverUrl,
+            filename = file.name,
+            description = meta.description.ifBlank { seedBook.description },
+            sizeBytes = file.length(),
+            publisher = meta.publisher.ifBlank { seedBook.publisher },
+            language = meta.language.ifBlank { seedBook.language },
+            published = meta.published.ifBlank { seedBook.published },
+            tags = meta.tags.ifEmpty { seedBook.tags },
+            series = meta.series.ifBlank { seedBook.series },
+            seriesIndex = if (meta.series.isNotBlank()) meta.seriesIndex else seedBook.seriesIndex,
+            asin = meta.asin.ifBlank { seedBook.asin },
+            isbn = meta.isbn.ifBlank { seedBook.isbn },
+            isLcp = meta.isLcpProtected || seedBook.isLcp,
+            drmLabel = if (meta.isLcpProtected || seedBook.isLcp) "Readium LCP" else seedBook.drmLabel,
+        )
+
+        // If this is an LCP-protected EPUB without an unlocked key yet, prompt for passphrase!
+        if (finalBook.isLcp && lcpLicenseStore.get(finalBook.filename) == null) {
+            val embedded = withContext(Dispatchers.IO) { ReadiumLcp.readEmbeddedLicense(file) }
+            if (embedded != null) {
+                withContext(Dispatchers.IO) { books.remember(finalBook) }
+                _state.update {
+                    it.copy(
+                        pendingLcpUnlock = PendingLcpUnlock(
+                            title = finalBook.title,
+                            bookFilename = finalBook.filename,
+                            license = embedded,
+                            book = finalBook,
+                            localEpubFile = file,
+                        )
+                    )
+                }
+                loadLibrary(withProgress = false)
+                return
+            }
+        }
+
+        withContext(Dispatchers.IO) { books.remember(finalBook) }
+        // If standalone mode modified OPF metadata on a cloud-folder book, push updated file back quietly.
+        if (!cwaConnected && originSource != null && originSource.isCloudFolder && !finalBook.isLcp) {
+            viewModelScope.launch {
+                runCatching { CloudFolderClient(getApplication(), http, originSource).uploadBinary(file.name, file) }
+            }
+        }
+        loadLibrary(withProgress = true)
+        _state.update {
+            it.copy(
+                tab = AppTab.LIBRARY,
+                message = "Added \"${finalBook.title}\" to Library",
+            )
+        }
+        if (_state.value.connected && _state.value.authorized) requestSync()
+    }
+
+    /** Unlocks a pending Readium LCP license with [passphrase], verifies status, downloads publication if needed, and pushes key to X4 Pro. */
+    fun submitLcpPassphrase(passphrase: String) = viewModelScope.launch {
+        val prompt = _state.value.pendingLcpUnlock ?: return@launch
+        try {
+            val unlocked = withContext(Dispatchers.IO) {
+                ReadiumLcp.unlock(prompt.license, passphrase, prompt.bookFilename)
+            }
+            if (unlocked.isExpired()) {
+                _state.update { it.copy(pendingLcpUnlock = prompt.copy(error = "This Readium LCP license has expired.")) }
+                return@launch
+            }
+            prompt.license.statusHref?.let { statusUrl ->
+                val status = ReadiumLcp.checkLicenseStatus(http, statusUrl)
+                if (status in setOf("revoked", "cancelled", "returned", "expired")) {
+                    _state.update { it.copy(pendingLcpUnlock = prompt.copy(error = "License status is \"$status\".")) }
+                    return@launch
+                }
+            }
+
+            // If we only had a standalone `.lcpl` file, download the encrypted EPUB from its `publication` link now.
+            val epubFile = prompt.localEpubFile ?: run {
+                val pubUrl = prompt.license.publicationHref ?: error("LCP license has no publication download URL")
+                val target = books.fileFor(prompt.book)
+                showTransfer(TransferProgress("Downloading \"${prompt.title}\"", 0, 0, owner = "lcp:${prompt.bookFilename}"))
+                try {
+                    GenericOpdsClient(http, BookSourceConfig(name = "LCP", type = BookSourceType.OPDS, url = pubUrl))
+                        .download(pubUrl, target)
+                } finally {
+                    endTransfer("lcp:${prompt.bookFilename}")
+                }
+                target
+            }
+
+            withContext(Dispatchers.IO) {
+                lcpLicenseStore.put(unlocked)
+                val meta = EpubMetadataIO.read(epubFile, includeCoverBytes = false)
+                val updatedBook = prompt.book.copy(
+                    title = meta?.title?.ifBlank { null } ?: prompt.book.title,
+                    author = meta?.author?.ifBlank { null } ?: prompt.book.author,
+                    sizeBytes = epubFile.length(),
+                    isLcp = true,
+                    drmLabel = "Readium LCP (unlocked)",
+                )
+                books.remember(updatedBook)
+            }
+            _state.update {
+                it.copy(
+                    pendingLcpUnlock = null,
+                    tab = AppTab.LIBRARY,
+                    message = "Unlocked Readium LCP book \"${prompt.title}\"",
+                )
+            }
+            loadLibrary(withProgress = false)
+            if (_state.value.connected && _state.value.authorized) {
+                if (readerHasFeature(LCP_FEATURE)) {
+                    runCatching { ble.sendLcpLicense(unlocked) }
+                }
+                requestSync()
+            }
+        } catch (e: Exception) {
+            _state.update {
+                it.copy(pendingLcpUnlock = prompt.copy(error = e.message ?: "Could not unlock LCP license"))
+            }
+        }
+    }
+
+    fun dismissLcpPrompt() {
+        _state.update { it.copy(pendingLcpUnlock = null) }
+    }
+
+    /**
+     * Uploads any non-CWA book currently on the phone's Library to Calibre-Web Automated,
+     * making CWA the metadata and reading-progress source of truth for that book.
+     */
+    fun addLocalBookToCwa(book: Book) = viewModelScope.launch {
+        val c = _state.value.config
+        if (!c.serverConfigured || c.username.isBlank()) {
+            _state.update { it.copy(message = "Configure Calibre in Settings first") }
+            return@launch
+        }
+        val file = books.fileFor(book)
+        if (!file.exists()) {
+            _state.update { it.copy(message = "Download the book first") }
+            return@launch
+        }
+        if (book.isLcp) {
+            _state.update { it.copy(message = "LCP-protected books stay managed locally") }
+            return@launch
+        }
+        val owner = "cwa-upload:${book.filename}"
+        showTransfer(TransferProgress("Adding \"${book.title}\" to Calibre…", 0, file.length(), owner = owner))
+        try {
+            val upload = runCatching { CalibreUploader(http, c.base, c.username, c.password).upload(file, book.filename) }
+            upload.fold(
+                onSuccess = {
+                    val upgraded = book.copy(sourceId = "cwa", sourceType = "CWA")
+                    withContext(Dispatchers.IO) { books.remember(upgraded) }
+                    loadLibrary(withProgress = true)
+                    refresh()
+                    _state.update {
+                        it.copy(message = "Added \"${book.title}\" to Calibre — CWA is now source of truth")
+                    }
+                },
+                onFailure = { e ->
+                    _state.update {
+                        it.copy(
+                            message = if (e is CalibreUploader.Refused) "Calibre rejected the book"
+                            else "Could not upload to Calibre: ${e.message}"
+                        )
+                    }
+                },
+            )
+        } finally {
+            endTransfer(owner)
+        }
+    }
+
+    /** Connects an Android Storage Access Framework folder (`OpenDocumentTree`) with persistable permissions. */
+    fun connectSafFolder(treeUri: Uri, label: String) = viewModelScope.launch {
+        val app = getApplication<Application>()
+        runCatching {
+            app.contentResolver.takePersistableUriPermission(
+                treeUri,
+                Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION,
+            )
+        }
+        val cfg = BookSourceConfig(
+            name = label.ifBlank { "Device folder" },
+            type = BookSourceType.SAF_FOLDER,
+            folderPath = treeUri.toString(),
+        )
+        addBookSource(cfg)
+    }
+
+    /** Starts OAuth 2.0 PKCE browser sign-in for a Dropbox, OneDrive, or Google Drive source. */
+    fun startCloudOAuth(source: BookSourceConfig) {
+        if (source.clientId.isBlank()) {
+            _state.update { it.copy(message = "Enter an OAuth Client ID (or paste an access token)") }
+            return
+        }
+        val (verifier, challenge) = CloudFolderClient.generatePkce()
+        val oauthState = java.util.UUID.randomUUID().toString()
+        pendingOAuthSession = PendingOAuthSession(
+            sourceId = source.id,
+            type = source.type,
+            clientId = source.clientId,
+            codeVerifier = verifier,
+            state = oauthState,
+        )
+        val url = CloudFolderClient.buildOAuthUrl(source.type, source.clientId, oauthState, challenge)
+        _state.update { it.copy(pendingOAuthUrl = url) }
+    }
+
+    fun clearPendingOAuthUrl() {
+        _state.update { it.copy(pendingOAuthUrl = null) }
+    }
+
+    private fun completeCloudOAuth(callbackUri: Uri) = viewModelScope.launch {
+        val session = pendingOAuthSession ?: return@launch
+        val code = callbackUri.getQueryParameter("code")
+        val returnedState = callbackUri.getQueryParameter("state")
+        if (code.isNullOrBlank() || returnedState != session.state) {
+            _state.update { it.copy(message = "Cloud sign-in was cancelled or failed") }
+            pendingOAuthSession = null
+            return@launch
+        }
+        pendingOAuthSession = null
+        runCatching {
+            CloudFolderClient.exchangeOAuthCode(http, session.type, session.clientId, code, session.codeVerifier)
+        }.fold(
+            onSuccess = { (access, refresh) ->
+                val existing = _state.value.bookSources.firstOrNull { it.id == session.sourceId }
+                    ?: BookSourceConfig(id = session.sourceId, name = session.type.label, type = session.type, clientId = session.clientId)
+                addBookSource(existing.copy(secret = access, refreshToken = refresh.ifBlank { existing.refreshToken }))
+            },
+            onFailure = { e ->
+                _state.update { it.copy(message = "Cloud sign-in failed: ${e.message}") }
+            },
+        )
+    }
+
+    /** Syncs `.bluecarrel-progress.json` across any connected cloud/SAF folders when CWA is not configured. */
+    private suspend fun syncCloudFolderProgressIfNeeded() {
+        val cloudSources = _state.value.bookSources.filter { it.isCloudFolder }
+        if (cloudSources.isEmpty()) return
+        for (src in cloudSources) {
+            if (src.type != BookSourceType.SAF_FOLDER && src.secret.isBlank()) continue
+            runCatching { CloudFolderClient(getApplication(), http, src).syncProgressJson(localProgressStore) }
+        }
+    }
+
+    private suspend fun pushKoboProgressIfConfigured(book: Book, percentage: Float) {
+        val koboSrc = _state.value.bookSources.firstOrNull { it.type == BookSourceType.KOBO && it.secret.isNotBlank() }
+            ?: return
+        runCatching { KoboClient(http, koboSrc).pushReadingState(book.koboEntitlementId, percentage) }
+    }
+
+    private fun resolveUriDisplayName(context: Context, uri: Uri): String {
+        runCatching {
+            context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+                if (c.moveToFirst()) return c.getString(0) ?: "book.epub"
+            }
+        }
+        return uri.lastPathSegment?.substringAfterLast('/')?.ifBlank { null } ?: "book.epub"
+    }
 
     /**
      * Only reached if BluecarrelApp's process-wide store is ever cleared: this is no

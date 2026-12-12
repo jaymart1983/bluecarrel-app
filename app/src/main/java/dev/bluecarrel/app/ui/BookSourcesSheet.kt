@@ -1,0 +1,609 @@
+package dev.bluecarrel.app.ui
+
+import android.content.Intent
+import android.net.Uri
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.unit.dp
+import dev.bluecarrel.app.PendingLcpUnlock
+import dev.bluecarrel.app.UiState
+import dev.bluecarrel.app.data.*
+
+/**
+ * Horizontal source switcher bar shown at the top of the Store tab whenever
+ * external sources exist or CWA is not configured.
+ */
+@Composable
+fun StoreSourceBar(
+    cwaConfigured: Boolean,
+    sources: List<BookSourceConfig>,
+    activeSourceId: String,
+    onSelectSource: (String) -> Unit,
+    onOpenSources: () -> Unit,
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .horizontalScroll(rememberScrollState())
+            .padding(horizontal = 12.dp, vertical = 6.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        if (cwaConfigured || sources.isEmpty()) {
+            FilterChip(
+                selected = activeSourceId == "cwa",
+                onClick = { onSelectSource("cwa") },
+                label = { Text(if (cwaConfigured) "Calibre (CWA)" else "Calibre") },
+            )
+        }
+        for (src in sources) {
+            FilterChip(
+                selected = activeSourceId == src.id,
+                onClick = { onSelectSource(src.id) },
+                label = { Text(src.name) },
+            )
+        }
+        AssistChip(
+            onClick = onOpenSources,
+            label = { Text("+ Sources") },
+        )
+    }
+}
+
+/**
+ * Store view for non-CWA sources (Generic OPDS 1.2/2.0, Dropbox, OneDrive,
+ * Google Drive, SAF local folders, and Kobo).
+ */
+@Composable
+fun ExternalStorePane(
+    state: UiState,
+    cachedFilenames: Set<String>,
+    onSearch: (String) -> Unit,
+    onNavigate: (String) -> Unit,
+    onNavigateBack: () -> Unit,
+    onRefresh: () -> Unit,
+    onNextPage: (String) -> Unit,
+    onDownloadBook: (Book) -> Unit,
+    onAddToCwa: (Book) -> Unit,
+    onOpenSources: () -> Unit,
+) {
+    var query by remember(state.activeStoreSourceId) { mutableStateOf("") }
+    val activeSource = state.bookSources.firstOrNull { it.id == state.activeStoreSourceId }
+
+    Column(Modifier.fillMaxSize()) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            if (state.externalNavStack.size > 1) {
+                TextButton(onClick = onNavigateBack) { Text("Back") }
+            }
+            OutlinedTextField(
+                value = query,
+                onValueChange = { query = it },
+                singleLine = true,
+                placeholder = {
+                    Text(
+                        if (state.externalSearchTemplate != null) "Search ${activeSource?.name ?: "catalog"}"
+                        else "Filter ${activeSource?.name ?: "books"}"
+                    )
+                },
+                modifier = Modifier.weight(1f),
+            )
+            Button(onClick = { onSearch(query) }, enabled = !state.externalLoading) {
+                Text("Go")
+            }
+        }
+
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 2.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                state.externalFeedTitle.ifBlank { activeSource?.name ?: "Book source" },
+                style = MaterialTheme.typography.titleSmall,
+                fontWeight = FontWeight.Medium,
+            )
+            TextButton(onClick = onRefresh, enabled = !state.externalLoading) {
+                Text("Refresh")
+            }
+        }
+
+        if (state.externalLoading) {
+            LinearProgressIndicator(Modifier.fillMaxWidth())
+        }
+
+        state.externalError?.let { err ->
+            Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(err, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodyMedium)
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(onClick = onRefresh) { Text("Retry") }
+                    TextButton(onClick = onOpenSources) { Text("Configure source") }
+                }
+            }
+        }
+
+        LazyColumn(
+            modifier = Modifier.fillMaxSize(),
+            contentPadding = PaddingValues(bottom = 80.dp),
+        ) {
+            if (state.externalNav.isNotEmpty()) {
+                item {
+                    Text(
+                        "Categories",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
+                    )
+                }
+                items(state.externalNav, key = { it.href }) { nav ->
+                    ListItem(
+                        headlineContent = { Text(nav.title, fontWeight = FontWeight.Medium) },
+                        supportingContent = nav.subtitle.takeIf { it.isNotBlank() }?.let { { Text(it) } },
+                        trailingContent = { Text("Open", color = MaterialTheme.colorScheme.primary) },
+                        modifier = Modifier.clickable { onNavigate(nav.href) },
+                    )
+                    HorizontalDivider()
+                }
+            }
+
+            if (state.externalBooks.isNotEmpty()) {
+                item {
+                    Text(
+                        "Books (${state.externalBooks.size})",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
+                    )
+                }
+                items(state.externalBooks, key = { "${it.sourceId}:${it.id}:${it.filename}" }) { book ->
+                    val inLibrary = book.filename in cachedFilenames
+                    val unsupportedDrm = book.drmLabel.startsWith("Kobo DRM") || book.drmLabel.startsWith("Adobe DRM")
+                    ListItem(
+                        headlineContent = { Text(book.title, fontWeight = FontWeight.Medium) },
+                        supportingContent = {
+                            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                Text(book.author, style = MaterialTheme.typography.bodySmall)
+                                val metaLine = buildList {
+                                    if (book.seriesLabel.isNotBlank()) add(book.seriesLabel)
+                                    if (book.asin.isNotBlank()) add("ASIN ${book.asin}")
+                                    else if (book.isbn.isNotBlank()) add("ISBN ${book.isbn}")
+                                    if (book.drmLabel.isNotBlank()) add(book.drmLabel)
+                                }.joinToString(" · ")
+                                if (metaLine.isNotBlank()) {
+                                    Text(
+                                        metaLine,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = if (unsupportedDrm) MaterialTheme.colorScheme.error
+                                        else MaterialTheme.colorScheme.primary,
+                                    )
+                                }
+                            }
+                        },
+                        trailingContent = {
+                            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                if (inLibrary && state.config.serverConfigured && book.isNonCwaSource && !book.isLcp) {
+                                    TextButton(onClick = { onAddToCwa(book) }) { Text("Add to CWA") }
+                                }
+                                if (inLibrary) {
+                                    Text(
+                                        "In Library",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = MaterialTheme.colorScheme.primary,
+                                    )
+                                } else {
+                                    FilledTonalButton(
+                                        onClick = { onDownloadBook(book) },
+                                        enabled = !unsupportedDrm && (book.downloadUrl != null || book.koboEntitlementId.isNotBlank()),
+                                    ) {
+                                        Text(if (book.isLcp) "Unlock" else "Get")
+                                    }
+                                }
+                            }
+                        },
+                    )
+                    HorizontalDivider()
+                }
+            } else if (!state.externalLoading && state.externalNav.isEmpty() && state.externalError == null) {
+                item {
+                    Text(
+                        "No books found in this source yet. Tap Refresh or check the folder/feed settings.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(16.dp),
+                    )
+                }
+            }
+
+            state.externalNextUrl?.let { next ->
+                item {
+                    Box(Modifier.fillMaxWidth().padding(16.dp), contentAlignment = Alignment.Center) {
+                        OutlinedButton(onClick = { onNextPage(next) }, enabled = !state.externalLoading) {
+                            Text("Next page")
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/**
+ * Settings -> Book sources panel for configuring Generic OPDS 1.2/2.0 catalogs,
+ * Cloud Folders (Dropbox, OneDrive, Google Drive, SAF), Kobo Sync, local EPUB/.lcpl
+ * import, and Readium LCP test/certification support.
+ */
+@Composable
+fun BookSourcesSettingsContent(
+    state: UiState,
+    onAddSource: (BookSourceConfig) -> Unit,
+    onRemoveSource: (String) -> Unit,
+    onBrowseSource: (String) -> Unit,
+    onImportLocalFile: (Uri) -> Unit,
+    onConnectSafFolder: (Uri, String) -> Unit,
+    onStartCloudOAuth: (BookSourceConfig) -> Unit,
+) {
+    val context = LocalContext.current
+    val filePicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) onImportLocalFile(uri)
+    }
+    val folderPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
+        if (uri != null) {
+            val label = uri.lastPathSegment?.substringAfterLast(':')?.substringAfterLast('/') ?: "Device folder"
+            onConnectSafFolder(uri, label)
+        }
+    }
+
+    var addType by remember { mutableStateOf(BookSourceType.OPDS) }
+    var name by remember { mutableStateOf("") }
+    var url by remember { mutableStateOf("") }
+    var auth by remember { mutableStateOf(BookSourceAuth.NONE) }
+    var username by remember { mutableStateOf("") }
+    var secret by remember { mutableStateOf("") }
+    var refreshToken by remember { mutableStateOf("") }
+    var clientId by remember { mutableStateOf("") }
+    var folderPath by remember { mutableStateOf("") }
+
+    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        Text(
+            if (state.config.serverConfigured) {
+                "Calibre-Web Automated is connected as your primary library. Any source added here " +
+                    "can also be browsed, downloaded, or promoted into CWA with \"Add to CWA\"."
+            } else {
+                "Standalone mode active: Bluecarrel automatically enriches metadata from Open Library / " +
+                    "Google Books, writes ASIN/ISBN keys into EPUB files, and tracks kosync reading progress locally " +
+                    "(and in connected cloud folders)."
+            },
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+
+        // Quick local actions (Send-To / Open-With also works from any Android app)
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+            Button(
+                onClick = { filePicker.launch(arrayOf("*/*")) },
+                modifier = Modifier.weight(1f),
+            ) { Text("Import EPUB / .lcpl") }
+            OutlinedButton(
+                onClick = { folderPicker.launch(null) },
+                modifier = Modifier.weight(1f),
+            ) { Text("Link local folder") }
+        }
+
+        // Configured sources list
+        if (state.bookSources.isNotEmpty()) {
+            HorizontalDivider(Modifier.padding(vertical = 4.dp))
+            Text("Connected sources", style = MaterialTheme.typography.titleMedium)
+            for (src in state.bookSources) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Column(Modifier.weight(1f)) {
+                        Text(src.name, fontWeight = FontWeight.Medium)
+                        Text(
+                            buildString {
+                                append(src.type.label)
+                                if (src.url.isNotBlank()) append(" · ").append(src.url)
+                                else if (src.folderPath.isNotBlank()) append(" · ").append(src.folderPath.take(40))
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    Row {
+                        TextButton(onClick = { onBrowseSource(src.id) }) { Text("Open") }
+                        TextButton(onClick = { onRemoveSource(src.id) }) {
+                            Text("Remove", color = MaterialTheme.colorScheme.error)
+                        }
+                    }
+                }
+            }
+        }
+
+        // 1-tap OPDS presets
+        HorizontalDivider(Modifier.padding(vertical = 4.dp))
+        Text("Starter OPDS catalogs (1-tap add)", style = MaterialTheme.typography.titleMedium)
+        Row(
+            modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            for (preset in BookSourceStore.PRESETS) {
+                val alreadyAdded = state.bookSources.any { it.url == preset.url }
+                AssistChip(
+                    onClick = { if (!alreadyAdded) onAddSource(preset) },
+                    enabled = !alreadyAdded,
+                    label = { Text(if (alreadyAdded) "${preset.name} ✓" else "+ ${preset.name}") },
+                )
+            }
+        }
+
+        // Add custom source form
+        HorizontalDivider(Modifier.padding(vertical = 4.dp))
+        Text("Add custom source", style = MaterialTheme.typography.titleMedium)
+        Row(
+            modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            listOf(
+                BookSourceType.OPDS,
+                BookSourceType.DROPBOX,
+                BookSourceType.ONEDRIVE,
+                BookSourceType.GOOGLE_DRIVE,
+                BookSourceType.KOBO,
+            ).forEach { t ->
+                FilterChip(
+                    selected = addType == t,
+                    onClick = { addType = t },
+                    label = { Text(t.label.removeSuffix(" folder").removeSuffix(" catalog")) },
+                )
+            }
+        }
+
+        OutlinedTextField(
+            value = name,
+            onValueChange = { name = it },
+            label = { Text("Display name") },
+            placeholder = { Text(addType.label) },
+            singleLine = true,
+            modifier = Modifier.fillMaxWidth(),
+        )
+
+        when (addType) {
+            BookSourceType.OPDS -> {
+                OutlinedTextField(
+                    value = url,
+                    onValueChange = { url = it },
+                    label = { Text("OPDS 1.2 or 2.0 URL (https://)") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    BookSourceAuth.entries.forEach { a ->
+                        FilterChip(
+                            selected = auth == a,
+                            onClick = { auth = a },
+                            label = { Text(a.label) },
+                        )
+                    }
+                }
+                if (auth == BookSourceAuth.BASIC) {
+                    OutlinedTextField(
+                        value = username,
+                        onValueChange = { username = it },
+                        label = { Text("Username") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+                if (auth != BookSourceAuth.NONE) {
+                    OutlinedTextField(
+                        value = secret,
+                        onValueChange = { secret = it },
+                        label = { Text(if (auth == BookSourceAuth.BEARER) "Bearer token" else "Password") },
+                        visualTransformation = PasswordVisualTransformation(),
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+            }
+            BookSourceType.DROPBOX, BookSourceType.ONEDRIVE, BookSourceType.GOOGLE_DRIVE -> {
+                OutlinedTextField(
+                    value = folderPath,
+                    onValueChange = { folderPath = it },
+                    label = {
+                        Text(
+                            if (addType == BookSourceType.GOOGLE_DRIVE) "Google Drive folder ID (blank = root)"
+                            else "Folder path (e.g. /Books)"
+                        )
+                    },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                OutlinedTextField(
+                    value = clientId,
+                    onValueChange = { clientId = it },
+                    label = { Text("OAuth Client ID (for PKCE sign-in)") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                OutlinedTextField(
+                    value = secret,
+                    onValueChange = { secret = it },
+                    label = { Text("Access token (optional — filled by OAuth)") },
+                    visualTransformation = PasswordVisualTransformation(),
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Text(
+                    "Stores tiny .bluecarrel-index.json & .bluecarrel-progress.json files right inside the folder.",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                if (clientId.isNotBlank()) {
+                    OutlinedButton(
+                        onClick = {
+                            val draft = BookSourceConfig(
+                                name = name.ifBlank { addType.label },
+                                type = addType,
+                                folderPath = folderPath.trim(),
+                                clientId = clientId.trim(),
+                                secret = secret.trim(),
+                            )
+                            onAddSource(draft)
+                            onStartCloudOAuth(draft)
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                    ) { Text("Sign in with ${addType.label.removeSuffix(" folder")} (OAuth PKCE)") }
+                }
+            }
+            BookSourceType.KOBO -> {
+                OutlinedTextField(
+                    value = secret,
+                    onValueChange = { secret = it },
+                    label = { Text("Kobo Access Token") },
+                    visualTransformation = PasswordVisualTransformation(),
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                OutlinedTextField(
+                    value = refreshToken,
+                    onValueChange = { refreshToken = it },
+                    label = { Text("Kobo Refresh Token (optional)") },
+                    visualTransformation = PasswordVisualTransformation(),
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Text(
+                    "Virtual Kobo reader sync: DRM-free & Readium LCP titles download directly; " +
+                        "Kobo-DRM (KDRM) titles are badged as unsupported on X4 Pro.",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                OutlinedButton(
+                    onClick = {
+                        runCatching {
+                            context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(KoboClient.ACTIVATION_URL)))
+                        }
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                ) { Text("Open Kobo sign-in in browser") }
+            }
+            BookSourceType.SAF_FOLDER -> Unit
+        }
+
+        Button(
+            onClick = {
+                val (devId, serial) = if (addType == BookSourceType.KOBO) KoboClient.newVirtualIdentity() else ("" to "")
+                val cfg = BookSourceConfig(
+                    name = name.trim().ifBlank { addType.label },
+                    type = addType,
+                    url = url.trim(),
+                    auth = auth,
+                    username = username.trim(),
+                    secret = secret.trim(),
+                    refreshToken = refreshToken.trim(),
+                    clientId = clientId.trim(),
+                    folderPath = folderPath.trim(),
+                    deviceId = devId,
+                    serialNumber = serial,
+                )
+                onAddSource(cfg)
+                name = ""; url = ""; username = ""; secret = ""; refreshToken = ""; clientId = ""; folderPath = ""
+            },
+            enabled = when (addType) {
+                BookSourceType.OPDS -> HttpGuard.isHttps(url)
+                BookSourceType.DROPBOX, BookSourceType.ONEDRIVE, BookSourceType.GOOGLE_DRIVE ->
+                    secret.isNotBlank() || clientId.isNotBlank()
+                BookSourceType.KOBO -> secret.isNotBlank() || refreshToken.isNotBlank()
+                BookSourceType.SAF_FOLDER -> false
+            },
+            modifier = Modifier.fillMaxWidth(),
+        ) { Text("Save ${addType.label}") }
+
+        // Readium LCP prototype & EDRLab certification support note
+        HorizontalDivider(Modifier.padding(vertical = 4.dp))
+        Text("Readium LCP (DRM ebooks)", style = MaterialTheme.typography.titleMedium)
+        Text(
+            "Bluecarrel + X4 Pro firmware support ISO/IEC 23078-2 Readium LCP in-RAM decryption " +
+                "(ready to test now with EDRLab's free public test books — no account required). " +
+                "Production certification with EDRLab (€300/yr) is planned so commercial LCP stores " +
+                "(eBooks.com, Readino, libraries) work seamlessly.",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        OutlinedButton(
+            onClick = {
+                runCatching {
+                    context.startActivity(
+                        Intent(Intent.ACTION_VIEW, Uri.parse("https://github.com/sponsors/jaymart1983"))
+                    )
+                }
+            },
+            modifier = Modifier.fillMaxWidth(),
+        ) { Text("Support Bluecarrel & LCP certification") }
+    }
+}
+
+/** Prompts the user for the Readium LCP passphrase to unlock an `.lcpl` or LCP-encrypted EPUB. */
+@Composable
+fun LcpPassphraseDialog(
+    prompt: PendingLcpUnlock,
+    onSubmit: (String) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    var passphrase by remember(prompt.license.id) { mutableStateOf("") }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Unlock Readium LCP book") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(prompt.title, fontWeight = FontWeight.Medium)
+                if (prompt.license.passphraseHint.isNotBlank()) {
+                    Text(
+                        "Hint: ${prompt.license.passphraseHint}",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                OutlinedTextField(
+                    value = passphrase,
+                    onValueChange = { passphrase = it },
+                    label = { Text("Passphrase") },
+                    visualTransformation = PasswordVisualTransformation(),
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                prompt.error?.let { err ->
+                    Text(err, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+                }
+            }
+        },
+        confirmButton = {
+            Button(onClick = { onSubmit(passphrase) }, enabled = passphrase.isNotBlank()) {
+                Text("Unlock")
+            }
+        },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } },
+    )
+}

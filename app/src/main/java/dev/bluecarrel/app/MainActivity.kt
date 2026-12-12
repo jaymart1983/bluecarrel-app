@@ -1,5 +1,6 @@
 package dev.bluecarrel.app
 
+import android.content.Intent
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
@@ -45,8 +46,15 @@ class MainActivity : ComponentActivity() {
         offerBackgroundSetup()
     }
 
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        vm.handleIncomingIntent(intent)
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        intent?.let { vm.handleIncomingIntent(it) }
         enableEdgeToEdge()
         setContent {
             val state by vm.state.collectAsStateWithLifecycle()

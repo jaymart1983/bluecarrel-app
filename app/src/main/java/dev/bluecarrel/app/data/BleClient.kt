@@ -1651,6 +1651,25 @@ class BleClient(private val context: Context) {
         return result?.state == "saved"
     }
 
+    /**
+     * Sends a verified Readium LCP content key and rights window to the X4 Pro
+     * over the Security v2 encrypted BLE link (stored in ESP32 NVS, never on SD).
+     */
+    suspend fun sendLcpLicense(license: ReadiumLcp.UnlockedLicense): Boolean {
+        val command = JSONObject()
+            .put("op", "lcp_license")
+            .put("name", license.bookFilename)
+            .put("license_id", license.licenseId)
+            .put("content_key", license.contentKeyHex)
+            .put("rights_start", license.rightsStartEpoch)
+            .put("rights_end", license.rightsEndEpoch)
+            .put("status", license.status)
+        val result = runCatching {
+            commandAwait(command, 8_000) { it.state == "saved" || it.state == "error" }
+        }.getOrNull()
+        return result?.state == "saved"
+    }
+
     // -------------------------------------------------------------- upload
 
     data class UploadResult(
