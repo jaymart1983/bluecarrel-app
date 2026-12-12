@@ -387,6 +387,8 @@ fun AppScaffold(vm: MainViewModel) {
                     onNextPage = { next -> vm.browseExternalSource(next, pushBreadcrumb = true) },
                     onDownloadBook = { book -> vm.downloadExternalBook(book) },
                     onAddToCwa = { book -> vm.addLocalBookToCwa(book) },
+                    onOpdsSignIn = { vm.triggerOpdsSignIn() },
+                    onOpdsSignOut = { vm.signOutActiveOpdsSource() },
                     onOpenSources = { settingsSection = SettingsSection.SOURCES },
                 )
             } else {
@@ -489,6 +491,15 @@ fun AppScaffold(vm: MainViewModel) {
             vm.clearPendingOAuthUrl()
             runCatching { ctx.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(authUrl))) }
         }
+    }
+
+    state.pendingOpdsAuth?.let { authPrompt ->
+        OpdsAuthDialog(
+            prompt = authPrompt,
+            onSubmitCredentials = { u, p -> vm.submitOpdsCredentials(u, p) },
+            onLaunchBrowserOAuth = { vm.launchOpdsOAuthFromPrompt() },
+            onDismiss = { vm.dismissOpdsAuthPrompt() },
+        )
     }
 
     state.pendingLcpUnlock?.let { lcpPrompt ->

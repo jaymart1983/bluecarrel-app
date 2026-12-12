@@ -118,13 +118,41 @@ object ReadiumLcp {
     }.getOrNull()
 
     /**
-     * Unlocks a Readium LCP license with [passphrase] (or raw SHA-256 hex digest).
+     * Unlocks a Readium LCP license with a plaintext [passphrase].
      * Verifies `key_check` equals `license.id`, then decrypts the 32-byte AES-256 content key.
      */
     fun unlock(license: LicenseDocument, passphrase: String, bookFilename: String): UnlockedLicense {
         val userKey = MessageDigest.getInstance("SHA-256")
             .digest(passphrase.toByteArray(Charsets.UTF_8))
+        return unlockWithUserKey(license, userKey, bookFilename)
+    }
 
+    /**
+     * Unlocks a Readium LCP license with an OPDS-supplied `lcp_hashed_passphrase`
+     * (either 32-byte Base64 from OPDS 2.0 or 64-char hex from OPDS 1.2).
+     */
+    fun unlockWithHashedPassphrase(
+        license: LicenseDocument,
+        hashedPassphrase: String,
+        bookFilename: String,
+    ): UnlockedLicense {
+        val trimmed = hashedPassphrase.trim()
+        val userKey = when {
+            trimmed.length == 64 && trimmed.all { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' } ->
+                hexToBytes(trimmed)
+            else -> runCatching { Base64.getDecoder().decode(trimmed) }.getOrNull()
+                ?: runCatching { Base64.getUrlDecoder().decode(trimmed) }.getOrNull()
+                ?: error("Invalid LCP hashed passphrase encoding")
+        }
+        if (userKey.size != 32) error("Unexpected LCP hashed passphrase length (${userKey.size})")
+        return unlockWithUserKey(license, userKey, bookFilename)
+    }
+
+    fun unlockWithUserKey(
+        license: LicenseDocument,
+        userKey: ByteArray,
+        bookFilename: String,
+    ): UnlockedLicense {
         val keyCheckCipher = Base64.getDecoder().decode(license.keyCheckB64)
         val keyCheckPlain = decryptAes256CbcXmlEnc(userKey, keyCheckCipher)
             ?: error("Incorrect passphrase")

@@ -19,6 +19,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import dev.bluecarrel.app.PendingLcpUnlock
+import dev.bluecarrel.app.PendingOpdsAuthPrompt
 import dev.bluecarrel.app.UiState
 import dev.bluecarrel.app.data.*
 
@@ -78,6 +79,8 @@ fun ExternalStorePane(
     onNextPage: (String) -> Unit,
     onDownloadBook: (Book) -> Unit,
     onAddToCwa: (Book) -> Unit,
+    onOpdsSignIn: () -> Unit,
+    onOpdsSignOut: () -> Unit,
     onOpenSources: () -> Unit,
 ) {
     var query by remember(state.activeStoreSourceId) { mutableStateOf("") }
@@ -122,9 +125,28 @@ fun ExternalStorePane(
                 state.externalFeedTitle.ifBlank { activeSource?.name ?: "Book source" },
                 style = MaterialTheme.typography.titleSmall,
                 fontWeight = FontWeight.Medium,
+                modifier = Modifier.weight(1f),
             )
-            TextButton(onClick = onRefresh, enabled = !state.externalLoading) {
-                Text("Refresh")
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                val isOpds = activeSource?.type == BookSourceType.OPDS
+                val opdsSignedIn = isOpds && activeSource?.auth == BookSourceAuth.OPDS_OAUTH && activeSource.secret.isNotBlank()
+                val canOpdsSignIn = isOpds && !opdsSignedIn && (
+                    state.externalAuthDocUrl != null ||
+                        activeSource?.auth == BookSourceAuth.OPDS_OAUTH ||
+                        !activeSource?.authDocUrl.isNullOrBlank()
+                    )
+                if (canOpdsSignIn) {
+                    TextButton(onClick = onOpdsSignIn, enabled = !state.externalLoading) {
+                        Text("Sign in")
+                    }
+                } else if (opdsSignedIn) {
+                    TextButton(onClick = onOpdsSignOut, enabled = !state.externalLoading) {
+                        Text("Sign out")
+                    }
+                }
+                TextButton(onClick = onRefresh, enabled = !state.externalLoading) {
+                    Text("Refresh")
+                }
             }
         }
 
@@ -178,6 +200,7 @@ fun ExternalStorePane(
                 items(state.externalBooks, key = { "${it.sourceId}:${it.id}:${it.filename}" }) { book ->
                     val inLibrary = book.filename in cachedFilenames
                     val unsupportedDrm = book.drmLabel.startsWith("Kobo DRM") || book.drmLabel.startsWith("Adobe DRM")
+                    val isBuyOnly = book.downloadUrl == null && !book.buyUrl.isNullOrBlank()
                     ListItem(
                         headlineContent = { Text(book.title, fontWeight = FontWeight.Medium) },
                         supportingContent = {
@@ -187,6 +210,7 @@ fun ExternalStorePane(
                                     if (book.seriesLabel.isNotBlank()) add(book.seriesLabel)
                                     if (book.asin.isNotBlank()) add("ASIN ${book.asin}")
                                     else if (book.isbn.isNotBlank()) add("ISBN ${book.isbn}")
+                                    if (book.priceLabel.isNotBlank() && isBuyOnly) add(book.priceLabel)
                                     if (book.drmLabel.isNotBlank()) add(book.drmLabel)
                                 }.joinToString(" · ")
                                 if (metaLine.isNotBlank()) {
@@ -213,9 +237,19 @@ fun ExternalStorePane(
                                 } else {
                                     FilledTonalButton(
                                         onClick = { onDownloadBook(book) },
-                                        enabled = !unsupportedDrm && (book.downloadUrl != null || book.koboEntitlementId.isNotBlank()),
+                                        enabled = !unsupportedDrm && (
+                                            book.downloadUrl != null ||
+                                                !book.buyUrl.isNullOrBlank() ||
+                                                book.koboEntitlementId.isNotBlank()
+                                            ),
                                     ) {
-                                        Text(if (book.isLcp) "Unlock" else "Get")
+                                        Text(
+                                            when {
+                                                isBuyOnly -> "Buy"
+                                                book.isLcp -> "Unlock"
+                                                else -> "Get"
+                                            }
+                                        )
                                     }
                                 }
                             }
@@ -398,7 +432,10 @@ fun BookSourcesSettingsContent(
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth(),
                 )
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
                     BookSourceAuth.entries.forEach { a ->
                         FilterChip(
                             selected = auth == a,
@@ -406,6 +443,13 @@ fun BookSourcesSettingsContent(
                             label = { Text(a.label) },
                         )
                     }
+                }
+                if (auth == BookSourceAuth.OPDS_OAUTH) {
+                    Text(
+                        "Bluecarrel discovers OAuth sign-in automatically when you browse this catalog (works with eBooks.com Bookshelf, Readino, and OPDS Auth 1.0 servers).",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
                 }
                 if (auth == BookSourceAuth.BASIC) {
                     OutlinedTextField(
@@ -416,7 +460,7 @@ fun BookSourcesSettingsContent(
                         modifier = Modifier.fillMaxWidth(),
                     )
                 }
-                if (auth != BookSourceAuth.NONE) {
+                if (auth == BookSourceAuth.BASIC || auth == BookSourceAuth.BEARER) {
                     OutlinedTextField(
                         value = secret,
                         onValueChange = { secret = it },
@@ -605,5 +649,83 @@ fun LcpPassphraseDialog(
             }
         },
         dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } },
+    )
+}
+
+/** Authentication for OPDS 1.0 sign-in dialog (supports OAuth browser sign-in, OAuth Password, and Basic Auth). */
+@Composable
+fun OpdsAuthDialog(
+    prompt: PendingOpdsAuthPrompt,
+    onSubmitCredentials: (username: String, password: String) -> Unit,
+    onLaunchBrowserOAuth: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val credFlow = prompt.document.credentialFlow()
+    val browserFlow = prompt.document.browserOAuthFlow()
+    var username by remember(prompt.document.id) { mutableStateOf("") }
+    var password by remember(prompt.document.id) { mutableStateOf("") }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(prompt.document.title.ifBlank { "Sign in to ${prompt.sourceName}" }) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                if (prompt.document.description.isNotBlank()) {
+                    Text(
+                        prompt.document.description,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                if (browserFlow != null) {
+                    Button(
+                        onClick = onLaunchBrowserOAuth,
+                        enabled = !prompt.busy,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text("Sign in in browser (OAuth)")
+                    }
+                }
+                if (credFlow != null) {
+                    if (browserFlow != null) HorizontalDivider()
+                    OutlinedTextField(
+                        value = username,
+                        onValueChange = { username = it },
+                        label = { Text(credFlow.loginLabel) },
+                        singleLine = true,
+                        enabled = !prompt.busy,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    OutlinedTextField(
+                        value = password,
+                        onValueChange = { password = it },
+                        label = { Text(credFlow.passwordLabel) },
+                        visualTransformation = PasswordVisualTransformation(),
+                        singleLine = true,
+                        enabled = !prompt.busy,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+                if (prompt.busy) {
+                    LinearProgressIndicator(Modifier.fillMaxWidth())
+                }
+                prompt.error?.let { err ->
+                    Text(err, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+                }
+            }
+        },
+        confirmButton = {
+            if (credFlow != null) {
+                Button(
+                    onClick = { onSubmitCredentials(username, password) },
+                    enabled = !prompt.busy && username.isNotBlank() && password.isNotBlank(),
+                ) {
+                    Text("Sign in")
+                }
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss, enabled = !prompt.busy) { Text("Cancel") }
+        },
     )
 }
