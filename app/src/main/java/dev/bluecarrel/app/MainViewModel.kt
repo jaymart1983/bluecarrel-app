@@ -445,13 +445,17 @@ data class UiState(
     val externalNextUrl: String? = null,
     /** Optional search URL template for OPDS catalogs. */
     val externalSearchTemplate: String? = null,
+    /** OPDS Authentication Document URL advertised by the active feed (for proactive Sign-in). */
+    val externalAuthDocUrl: String? = null,
     /** True while loading or searching an external source. */
     val externalLoading: Boolean = false,
     /** Last error message from an external source, or null. */
     val externalError: String? = null,
+    /** Non-null when waiting for the user to sign in to an OPDS catalog (Basic / OAuth Password / Flow picker). */
+    val pendingOpdsAuth: PendingOpdsAuthPrompt? = null,
     /** Non-null when waiting for the user to enter a Readium LCP passphrase. */
     val pendingLcpUnlock: PendingLcpUnlock? = null,
-    /** Pending OAuth URL to open in a browser / Custom Tab, or null. */
+    /** Pending OAuth or external checkout URL to open in a browser / Custom Tab, or null. */
     val pendingOAuthUrl: String? = null,
 
     /**
@@ -554,12 +558,33 @@ data class PendingLcpUnlock(
     val error: String? = null,
 )
 
+/** Prompts the user to authenticate against an OPDS catalog (Basic, OAuth Password, or browser OAuth). */
+data class PendingOpdsAuthPrompt(
+    val sourceId: String,
+    val sourceName: String,
+    val document: OpdsAuth.AuthDocument,
+    val authDocUrl: String? = null,
+    val retryNavUrl: String? = null,
+    val retryBook: Book? = null,
+    val busy: Boolean = false,
+    val error: String? = null,
+)
+
 private data class PendingOAuthSession(
     val sourceId: String,
     val type: BookSourceType,
     val clientId: String,
     val codeVerifier: String,
     val state: String,
+    val isOpdsAuth: Boolean = false,
+    val opdsFlowType: OpdsAuth.FlowType? = null,
+    val tokenUrl: String = "",
+    val refreshUrl: String = "",
+    val redirectUri: String = CloudFolderClient.OAUTH_REDIRECT_URI,
+    val authDocId: String = "",
+    val authDocUrl: String = "",
+    val retryNavUrl: String? = null,
+    val retryBook: Book? = null,
 )
 
 class MainViewModel(app: Application) : AndroidViewModel(app) {
@@ -6728,6 +6753,20 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         if (_state.value.activeStoreSourceId != "cwa") browseExternalSource()
     }
 
+    private fun opdsClientFor(src: BookSourceConfig): GenericOpdsClient = GenericOpdsClient(
+        http = http,
+        source = src,
+        onTokenRefreshed = { access, refresh ->
+            val updated = src.copy(
+                auth = BookSourceAuth.OPDS_OAUTH,
+                secret = access,
+                refreshToken = refresh.ifBlank { src.refreshToken },
+            )
+            val list = withContext(Dispatchers.IO) { bookSourceStore.upsert(updated) }
+            _state.update { it.copy(bookSources = list) }
+        },
+    )
+
     fun selectStoreSource(sourceId: String) {
         if (_state.value.activeStoreSourceId == sourceId && sourceId != "cwa" && _state.value.externalBooks.isNotEmpty()) return
         _state.update {
@@ -6739,6 +6778,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 externalFeedTitle = "",
                 externalNextUrl = null,
                 externalSearchTemplate = null,
+                externalAuthDocUrl = null,
                 externalError = null,
             )
         }
@@ -6757,7 +6797,14 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             when (src.type) {
                 BookSourceType.OPDS -> {
                     val targetUrl = navUrl ?: src.url
-                    val page = GenericOpdsClient(http, src).fetch(targetUrl)
+                    val page = opdsClientFor(src).fetch(targetUrl)
+                    val discoveredAuthDoc = page.authDocumentUrl?.takeIf { it.isNotBlank() }
+                    if (discoveredAuthDoc != null && discoveredAuthDoc != src.authDocUrl) {
+                        val updated = withContext(Dispatchers.IO) {
+                            bookSourceStore.upsert(src.copy(authDocUrl = discoveredAuthDoc))
+                        }
+                        _state.update { it.copy(bookSources = updated) }
+                    }
                     _state.update { s ->
                         val nextStack = if (pushBreadcrumb && navUrl != null) s.externalNavStack + navUrl
                         else if (navUrl == null) listOf(src.url) else s.externalNavStack
@@ -6768,6 +6815,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                             externalFeedTitle = page.title.ifBlank { src.name },
                             externalNextUrl = page.nextUrl,
                             externalSearchTemplate = page.searchUrlTemplate ?: s.externalSearchTemplate,
+                            externalAuthDocUrl = discoveredAuthDoc ?: s.externalAuthDocUrl ?: src.authDocUrl.ifBlank { null },
                             externalLoading = false,
                             externalError = null,
                         )
@@ -6790,6 +6838,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                             externalFeedTitle = src.name,
                             externalNextUrl = null,
                             externalSearchTemplate = null,
+                            externalAuthDocUrl = null,
                             externalLoading = false,
                             externalError = null,
                         )
@@ -6839,12 +6888,16 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                             externalFeedTitle = src.name,
                             externalNextUrl = null,
                             externalSearchTemplate = null,
+                            externalAuthDocUrl = null,
                             externalLoading = false,
                             externalError = null,
                         )
                     }
                 }
             }
+        } catch (authEx: OpdsAuth.AuthRequiredException) {
+            _state.update { it.copy(externalLoading = false, externalError = null) }
+            handleOpdsAuthRequired(src, authEx, retryNavUrl = navUrl ?: src.url)
         } catch (e: Exception) {
             _state.update {
                 it.copy(
@@ -6874,22 +6927,24 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             val tmpl = _state.value.externalSearchTemplate
             if (tmpl != null) {
                 _state.update { it.copy(externalLoading = true, externalError = null) }
-                runCatching { GenericOpdsClient(http, src).search(tmpl, q) }.fold(
-                    onSuccess = { page ->
-                        _state.update {
-                            it.copy(
-                                externalBooks = page.books,
-                                externalNav = page.navigation,
-                                externalFeedTitle = "Search: $q",
-                                externalNextUrl = page.nextUrl,
-                                externalLoading = false,
-                            )
-                        }
-                    },
-                    onFailure = { e ->
-                        _state.update { it.copy(externalLoading = false, externalError = e.message) }
-                    },
-                )
+                try {
+                    val page = opdsClientFor(src).search(tmpl, q)
+                    _state.update {
+                        it.copy(
+                            externalBooks = page.books,
+                            externalNav = page.navigation,
+                            externalFeedTitle = "Search: $q",
+                            externalNextUrl = page.nextUrl,
+                            externalAuthDocUrl = page.authDocumentUrl ?: it.externalAuthDocUrl,
+                            externalLoading = false,
+                        )
+                    }
+                } catch (authEx: OpdsAuth.AuthRequiredException) {
+                    _state.update { it.copy(externalLoading = false, externalError = null) }
+                    handleOpdsAuthRequired(src, authEx, retryNavUrl = GenericOpdsClient.expandSearchTemplate(tmpl, q))
+                } catch (e: Exception) {
+                    _state.update { it.copy(externalLoading = false, externalError = e.message) }
+                }
                 return@launch
             }
         }
@@ -6909,6 +6964,10 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             _state.update { it.copy(message = "${book.drmLabel} — cannot transfer to X4 Pro") }
             return@launch
         }
+        if (book.downloadUrl == null && !book.buyUrl.isNullOrBlank()) {
+            openExternalUrl(book.buyUrl)
+            return@launch
+        }
         val src = _state.value.bookSources.firstOrNull { it.id == book.sourceId }
         val owner = "ext:${book.filename}"
         showTransfer(TransferProgress("Downloading \"${book.title}\"", 0, book.sizeBytes, owner = owner))
@@ -6917,26 +6976,45 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             if (book.format.equals("lcpl", ignoreCase = true) ||
                 book.downloadUrl?.endsWith(".lcpl", ignoreCase = true) == true
             ) {
-                // Download .lcpl license JSON and prompt for passphrase before downloading encrypted EPUB
                 val url = book.downloadUrl ?: error("Missing LCP license URL")
                 val tmpLcpl = File(getApplication<Application>().cacheDir, "lcp-${System.nanoTime()}.lcpl")
                 try {
-                    if (src != null && src.type == BookSourceType.OPDS) {
-                        GenericOpdsClient(http, src).download(url, tmpLcpl)
+                    val client = if (src != null && src.type == BookSourceType.OPDS) {
+                        opdsClientFor(src)
                     } else {
                         GenericOpdsClient(http, BookSourceConfig(name = "LCP", type = BookSourceType.OPDS, url = url))
-                            .download(url, tmpLcpl)
                     }
+                    client.download(url, tmpLcpl)
                     val lic = ReadiumLcp.parseLicense(tmpLcpl.readText())
-                    _state.update {
-                        it.copy(
-                            pendingLcpUnlock = PendingLcpUnlock(
-                                title = book.title,
-                                bookFilename = book.filename,
-                                license = lic,
-                                book = book.copy(isLcp = true, drmLabel = "Readium LCP"),
-                            )
+                    val lcpBook = book.copy(isLcp = true, drmLabel = "Readium LCP")
+
+                    // Automatic Key Retrieval: try OPDS-supplied `lcp_hashed_passphrase` before prompting.
+                    val autoUnlocked = book.lcpHashedPassphrase.takeIf { it.isNotBlank() }?.let { hashed ->
+                        runCatching {
+                            withContext(Dispatchers.IO) {
+                                ReadiumLcp.unlockWithHashedPassphrase(lic, hashed, book.filename)
+                            }
+                        }.getOrNull()
+                    }
+                    if (autoUnlocked != null && !autoUnlocked.isExpired()) {
+                        finishLcpUnlock(
+                            unlocked = autoUnlocked,
+                            license = lic,
+                            book = lcpBook,
+                            localEpubFile = null,
+                            originSrc = src,
                         )
+                    } else {
+                        _state.update {
+                            it.copy(
+                                pendingLcpUnlock = PendingLcpUnlock(
+                                    title = book.title,
+                                    bookFilename = book.filename,
+                                    license = lic,
+                                    book = lcpBook,
+                                )
+                            )
+                        }
                     }
                 } finally {
                     tmpLcpl.delete()
@@ -6954,14 +7032,21 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 }
                 else -> {
                     val url = book.downloadUrl ?: error("Missing book download URL")
-                    val opdsCfg = src ?: BookSourceConfig(name = "OPDS", type = BookSourceType.OPDS, url = url)
-                    GenericOpdsClient(http, opdsCfg).download(url, target) { got, total ->
+                    val client = if (src != null) opdsClientFor(src)
+                    else GenericOpdsClient(http, BookSourceConfig(name = "OPDS", type = BookSourceType.OPDS, url = url))
+                    client.download(url, target) { got, total ->
                         if (total > 0) showTransfer(TransferProgress("Downloading \"${book.title}\"", got, total, owner = owner))
                     }
                 }
             }
 
             finalizeImportedEpub(target, seedBook = book, originSource = src)
+        } catch (authEx: OpdsAuth.AuthRequiredException) {
+            if (src != null) {
+                handleOpdsAuthRequired(src, authEx, retryBook = book)
+            } else {
+                _state.update { it.copy(message = authEx.message ?: "Sign-in required") }
+            }
         } catch (e: Exception) {
             _state.update { it.copy(message = "Download failed: ${e.message ?: "unknown error"}") }
         } finally {
@@ -6969,11 +7054,15 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    /** Handles Android `ACTION_VIEW`, `ACTION_SEND`, `ACTION_SEND_MULTIPLE`, and `bluecarrel://oauth/callback`. */
+    /** Handles Android `ACTION_VIEW`, `ACTION_SEND`, `ACTION_SEND_MULTIPLE`, `bluecarrel://oauth/callback`, and `opds://authorize/`. */
     fun handleIncomingIntent(intent: Intent) {
         val data = intent.data
-        if (data != null && data.scheme == "bluecarrel" && data.host == "oauth") {
-            completeCloudOAuth(data)
+        if (data != null && (
+                (data.scheme == "bluecarrel" && data.host == "oauth") ||
+                    (data.scheme == "opds" && data.host == "authorize")
+                )
+        ) {
+            completeOAuthCallback(data)
             return
         }
         when (intent.action) {
@@ -7166,53 +7255,16 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 _state.update { it.copy(pendingLcpUnlock = prompt.copy(error = "This Readium LCP license has expired.")) }
                 return@launch
             }
-            prompt.license.statusHref?.let { statusUrl ->
-                val status = ReadiumLcp.checkLicenseStatus(http, statusUrl)
-                if (status in setOf("revoked", "cancelled", "returned", "expired")) {
-                    _state.update { it.copy(pendingLcpUnlock = prompt.copy(error = "License status is \"$status\".")) }
-                    return@launch
-                }
-            }
-
-            // If we only had a standalone `.lcpl` file, download the encrypted EPUB from its `publication` link now.
-            val epubFile = prompt.localEpubFile ?: run {
-                val pubUrl = prompt.license.publicationHref ?: error("LCP license has no publication download URL")
-                val target = books.fileFor(prompt.book)
-                showTransfer(TransferProgress("Downloading \"${prompt.title}\"", 0, 0, owner = "lcp:${prompt.bookFilename}"))
-                try {
-                    GenericOpdsClient(http, BookSourceConfig(name = "LCP", type = BookSourceType.OPDS, url = pubUrl))
-                        .download(pubUrl, target)
-                } finally {
-                    endTransfer("lcp:${prompt.bookFilename}")
-                }
-                target
-            }
-
-            withContext(Dispatchers.IO) {
-                lcpLicenseStore.put(unlocked)
-                val meta = EpubMetadataIO.read(epubFile, includeCoverBytes = false)
-                val updatedBook = prompt.book.copy(
-                    title = meta?.title?.ifBlank { null } ?: prompt.book.title,
-                    author = meta?.author?.ifBlank { null } ?: prompt.book.author,
-                    sizeBytes = epubFile.length(),
-                    isLcp = true,
-                    drmLabel = "Readium LCP (unlocked)",
-                )
-                books.remember(updatedBook)
-            }
-            _state.update {
-                it.copy(
-                    pendingLcpUnlock = null,
-                    tab = AppTab.LIBRARY,
-                    message = "Unlocked Readium LCP book \"${prompt.title}\"",
-                )
-            }
-            loadLibrary(withProgress = false)
-            if (_state.value.connected && _state.value.authorized) {
-                if (readerHasFeature(LCP_FEATURE)) {
-                    runCatching { ble.sendLcpLicense(unlocked) }
-                }
-                requestSync()
+            val originSrc = _state.value.bookSources.firstOrNull { it.id == prompt.book.sourceId }
+            val err = finishLcpUnlock(
+                unlocked = unlocked,
+                license = prompt.license,
+                book = prompt.book,
+                localEpubFile = prompt.localEpubFile,
+                originSrc = originSrc,
+            )
+            if (err != null) {
+                _state.update { it.copy(pendingLcpUnlock = prompt.copy(error = err)) }
             }
         } catch (e: Exception) {
             _state.update {
@@ -7221,8 +7273,283 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    /**
+     * Completes an unlocked Readium LCP book import (used by both passphrase entry and
+     * OPDS Automatic Key Retrieval). Returns an error string on failure, or null on success.
+     */
+    private suspend fun finishLcpUnlock(
+        unlocked: ReadiumLcp.UnlockedLicense,
+        license: ReadiumLcp.LicenseDocument,
+        book: Book,
+        localEpubFile: File?,
+        originSrc: BookSourceConfig?,
+    ): String? {
+        license.statusHref?.let { statusUrl ->
+            val status = ReadiumLcp.checkLicenseStatus(http, statusUrl)
+            if (status in setOf("revoked", "cancelled", "returned", "expired")) {
+                return "License status is \"$status\"."
+            }
+        }
+
+        val epubFile = localEpubFile ?: run {
+            val pubUrl = license.publicationHref ?: return "LCP license has no publication download URL"
+            val target = books.fileFor(book)
+            showTransfer(TransferProgress("Downloading \"${book.title}\"", 0, 0, owner = "lcp:${book.filename}"))
+            try {
+                val client = if (originSrc != null && originSrc.type == BookSourceType.OPDS) {
+                    opdsClientFor(originSrc)
+                } else {
+                    GenericOpdsClient(http, BookSourceConfig(name = "LCP", type = BookSourceType.OPDS, url = pubUrl))
+                }
+                client.download(pubUrl, target)
+            } finally {
+                endTransfer("lcp:${book.filename}")
+            }
+            target
+        }
+
+        withContext(Dispatchers.IO) {
+            lcpLicenseStore.put(unlocked)
+            val meta = EpubMetadataIO.read(epubFile, includeCoverBytes = false)
+            val updatedBook = book.copy(
+                title = meta?.title?.ifBlank { null } ?: book.title,
+                author = meta?.author?.ifBlank { null } ?: book.author,
+                sizeBytes = epubFile.length(),
+                isLcp = true,
+                drmLabel = "Readium LCP (unlocked)",
+            )
+            books.remember(updatedBook)
+        }
+        _state.update {
+            it.copy(
+                pendingLcpUnlock = null,
+                tab = AppTab.LIBRARY,
+                message = "Unlocked Readium LCP book \"${book.title}\"",
+            )
+        }
+        loadLibrary(withProgress = false)
+        if (_state.value.connected && _state.value.authorized) {
+            if (readerHasFeature(LCP_FEATURE)) {
+                runCatching { ble.sendLcpLicense(unlocked) }
+            }
+            requestSync()
+        }
+        return null
+    }
+
     fun dismissLcpPrompt() {
         _state.update { it.copy(pendingLcpUnlock = null) }
+    }
+
+    /** Opens an external HTTPS checkout / registration URL in the phone's browser. */
+    fun openExternalUrl(url: String) {
+        if (!HttpGuard.isHttps(url)) {
+            _state.update { it.copy(message = "External link must use https://") }
+            return
+        }
+        _state.update { it.copy(pendingOAuthUrl = url) }
+    }
+
+    /** Proactively initiates Authentication for OPDS sign-in for the active OPDS catalog. */
+    fun triggerOpdsSignIn() = viewModelScope.launch {
+        val src = _state.value.bookSources.firstOrNull { it.id == _state.value.activeStoreSourceId } ?: return@launch
+        if (src.type != BookSourceType.OPDS) return@launch
+        val docUrl = _state.value.externalAuthDocUrl ?: src.authDocUrl.ifBlank { null }
+        if (docUrl != null) {
+            _state.update { it.copy(externalLoading = true, externalError = null) }
+            runCatching { OpdsAuth.fetchAuthDocument(http, docUrl) }.fold(
+                onSuccess = { doc ->
+                    _state.update { it.copy(externalLoading = false) }
+                    handleOpdsAuthRequired(
+                        src = src,
+                        authEx = OpdsAuth.AuthRequiredException(doc, failedUrl = src.url, authDocUrl = docUrl),
+                        retryNavUrl = _state.value.externalNavStack.lastOrNull() ?: src.url,
+                    )
+                },
+                onFailure = { e ->
+                    _state.update {
+                        it.copy(
+                            externalLoading = false,
+                            message = "Could not load sign-in document: ${e.message}",
+                        )
+                    }
+                },
+            )
+        } else {
+            // Re-fetch root without token to trigger the catalog's 401 OPDS Authentication Document.
+            browseExternalSource(src.url, pushBreadcrumb = false)
+        }
+    }
+
+    /** Clears saved OPDS OAuth tokens for the active catalog. */
+    fun signOutActiveOpdsSource() = viewModelScope.launch {
+        val src = _state.value.bookSources.firstOrNull { it.id == _state.value.activeStoreSourceId } ?: return@launch
+        val cleared = src.copy(secret = "", refreshToken = "")
+        val list = withContext(Dispatchers.IO) { bookSourceStore.upsert(cleared) }
+        _state.update { it.copy(bookSources = list, message = "Signed out of ${src.name}") }
+        browseExternalSource()
+    }
+
+    private fun handleOpdsAuthRequired(
+        src: BookSourceConfig,
+        authEx: OpdsAuth.AuthRequiredException,
+        retryNavUrl: String? = null,
+        retryBook: Book? = null,
+    ) {
+        val doc = authEx.document
+        val browserFlow = doc.browserOAuthFlow()
+        val credFlow = doc.credentialFlow()
+        // Persist discovered auth document metadata on the source.
+        viewModelScope.launch {
+            val next = src.copy(
+                auth = if (browserFlow != null) BookSourceAuth.OPDS_OAUTH else src.auth,
+                authDocUrl = authEx.authDocUrl?.ifBlank { null } ?: src.authDocUrl,
+                authDocId = doc.id.ifBlank { src.authDocId },
+                tokenUrl = browserFlow?.tokenUrl?.ifBlank { null } ?: src.tokenUrl,
+                refreshUrl = browserFlow?.refreshUrl?.ifBlank { null } ?: src.refreshUrl,
+            )
+            if (next != src) {
+                val list = withContext(Dispatchers.IO) { bookSourceStore.upsert(next) }
+                _state.update { it.copy(bookSources = list) }
+            }
+        }
+
+        // If browser OAuth is the only flow (e.g. eBooks.com or Readino), launch it immediately.
+        if (browserFlow != null && credFlow == null) {
+            launchOpdsOAuthFlow(
+                src = src,
+                doc = doc,
+                flow = browserFlow,
+                authDocUrl = authEx.authDocUrl,
+                retryNavUrl = retryNavUrl,
+                retryBook = retryBook,
+            )
+            return
+        }
+
+        _state.update {
+            it.copy(
+                pendingOpdsAuth = PendingOpdsAuthPrompt(
+                    sourceId = src.id,
+                    sourceName = src.name,
+                    document = doc,
+                    authDocUrl = authEx.authDocUrl,
+                    retryNavUrl = retryNavUrl,
+                    retryBook = retryBook,
+                )
+            )
+        }
+    }
+
+    fun launchOpdsOAuthFromPrompt() {
+        val prompt = _state.value.pendingOpdsAuth ?: return
+        val flow = prompt.document.browserOAuthFlow() ?: return
+        val src = _state.value.bookSources.firstOrNull { it.id == prompt.sourceId } ?: return
+        _state.update { it.copy(pendingOpdsAuth = null) }
+        launchOpdsOAuthFlow(
+            src = src,
+            doc = prompt.document,
+            flow = flow,
+            authDocUrl = prompt.authDocUrl,
+            retryNavUrl = prompt.retryNavUrl,
+            retryBook = prompt.retryBook,
+        )
+    }
+
+    private fun launchOpdsOAuthFlow(
+        src: BookSourceConfig,
+        doc: OpdsAuth.AuthDocument,
+        flow: OpdsAuth.AuthFlow,
+        authDocUrl: String?,
+        retryNavUrl: String?,
+        retryBook: Book?,
+    ) {
+        val (verifier, challenge) = CloudFolderClient.generatePkce()
+        val oauthState = java.util.UUID.randomUUID().toString()
+        val clientId = src.clientId.ifBlank { flow.clientId }.ifBlank { OpdsAuth.SHARED_CLIENT_ID }
+        val redirectUri = if (clientId == OpdsAuth.SHARED_CLIENT_ID) {
+            OpdsAuth.SHARED_CALLBACK_URI
+        } else {
+            OpdsAuth.APP_CALLBACK_URI
+        }
+        val url = OpdsAuth.buildAuthorizationUrl(
+            flow = flow,
+            clientId = clientId,
+            redirectUri = redirectUri,
+            state = oauthState,
+            codeChallenge = if (flow.type == OpdsAuth.FlowType.OAUTH_PKCE) challenge else null,
+        )
+        pendingOAuthSession = PendingOAuthSession(
+            sourceId = src.id,
+            type = BookSourceType.OPDS,
+            clientId = clientId,
+            codeVerifier = verifier,
+            state = oauthState,
+            isOpdsAuth = true,
+            opdsFlowType = flow.type,
+            tokenUrl = flow.tokenUrl.orEmpty(),
+            refreshUrl = flow.refreshUrl.orEmpty(),
+            redirectUri = redirectUri,
+            authDocId = doc.id,
+            authDocUrl = authDocUrl.orEmpty(),
+            retryNavUrl = retryNavUrl,
+            retryBook = retryBook,
+        )
+        _state.update { it.copy(pendingOAuthUrl = url) }
+    }
+
+    fun submitOpdsCredentials(username: String, password: String) = viewModelScope.launch {
+        val prompt = _state.value.pendingOpdsAuth ?: return@launch
+        val flow = prompt.document.credentialFlow() ?: return@launch
+        val src = _state.value.bookSources.firstOrNull { it.id == prompt.sourceId } ?: return@launch
+        _state.update { it.copy(pendingOpdsAuth = prompt.copy(busy = true, error = null)) }
+        try {
+            val updated = when (flow.type) {
+                OpdsAuth.FlowType.OAUTH_PASSWORD -> {
+                    val tokenUrl = flow.authenticateUrl ?: error("Missing OAuth password endpoint")
+                    val clientId = src.clientId.ifBlank { flow.clientId }.ifBlank { OpdsAuth.SHARED_CLIENT_ID }
+                    val tokens = OpdsAuth.exchangePasswordGrant(http, tokenUrl, clientId, username.trim(), password)
+                    src.copy(
+                        auth = BookSourceAuth.OPDS_OAUTH,
+                        username = "",
+                        secret = tokens.accessToken,
+                        refreshToken = tokens.refreshToken.ifBlank { src.refreshToken },
+                        tokenUrl = tokenUrl,
+                        refreshUrl = flow.refreshUrl?.ifBlank { null } ?: tokenUrl,
+                        authDocId = prompt.document.id,
+                        authDocUrl = prompt.authDocUrl?.ifBlank { null } ?: src.authDocUrl,
+                    )
+                }
+                else -> src.copy(
+                    auth = BookSourceAuth.BASIC,
+                    username = username.trim(),
+                    secret = password,
+                    authDocId = prompt.document.id,
+                    authDocUrl = prompt.authDocUrl?.ifBlank { null } ?: src.authDocUrl,
+                )
+            }
+            val list = withContext(Dispatchers.IO) { bookSourceStore.upsert(updated) }
+            _state.update {
+                it.copy(
+                    bookSources = list,
+                    pendingOpdsAuth = null,
+                    message = "Signed in to ${src.name}",
+                )
+            }
+            if (prompt.retryBook != null) {
+                downloadExternalBook(prompt.retryBook)
+            } else {
+                browseExternalSource(prompt.retryNavUrl, pushBreadcrumb = false)
+            }
+        } catch (e: Exception) {
+            _state.update {
+                it.copy(pendingOpdsAuth = prompt.copy(busy = false, error = e.message ?: "Sign-in failed"))
+            }
+        }
+    }
+
+    fun dismissOpdsAuthPrompt() {
+        _state.update { it.copy(pendingOpdsAuth = null) }
     }
 
     /**
@@ -7312,11 +7639,81 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         _state.update { it.copy(pendingOAuthUrl = null) }
     }
 
-    private fun completeCloudOAuth(callbackUri: Uri) = viewModelScope.launch {
-        val session = pendingOAuthSession ?: return@launch
-        val code = callbackUri.getQueryParameter("code")
-        val returnedState = callbackUri.getQueryParameter("state")
-        if (code.isNullOrBlank() || returnedState != session.state) {
+    private fun completeOAuthCallback(callbackUri: Uri) = viewModelScope.launch {
+        val params = OpdsAuth.parseCallbackParams(callbackUri.toString())
+        val errorCode = params["error"]
+        if (!errorCode.isNullOrBlank()) {
+            val desc = params["error_description"].orEmpty().ifBlank { errorCode }
+            _state.update { it.copy(message = "Sign-in cancelled or failed: $desc") }
+            pendingOAuthSession = null
+            return@launch
+        }
+
+        val session = pendingOAuthSession
+        val code = params["code"]
+        val implicitToken = params["access_token"]
+        val returnedState = params["state"]
+
+        // Handle OPDS OAuth callback (PKCE code exchange OR Implicit access_token in query/fragment).
+        if (session?.isOpdsAuth == true || callbackUri.scheme == "opds") {
+            if (session != null && !returnedState.isNullOrBlank() && returnedState != session.state) {
+                _state.update { it.copy(message = "OPDS sign-in state mismatch — please try again") }
+                pendingOAuthSession = null
+                return@launch
+            }
+            pendingOAuthSession = null
+            val targetSrc = _state.value.bookSources.firstOrNull {
+                it.id == (session?.sourceId ?: _state.value.activeStoreSourceId)
+            } ?: return@launch
+
+            runCatching {
+                when {
+                    !implicitToken.isNullOrBlank() -> OpdsAuth.TokenResult(
+                        accessToken = implicitToken,
+                        refreshToken = params["refresh_token"].orEmpty(),
+                        tokenType = params["token_type"].orEmpty().ifBlank { "bearer" },
+                    )
+                    !code.isNullOrBlank() && session != null && session.tokenUrl.isNotBlank() ->
+                        OpdsAuth.exchangeAuthorizationCode(
+                            http = http,
+                            tokenUrl = session.tokenUrl,
+                            clientId = session.clientId,
+                            redirectUri = session.redirectUri,
+                            code = code,
+                            codeVerifier = session.codeVerifier,
+                        )
+                    else -> error("Callback did not contain an access token or authorization code")
+                }
+            }.fold(
+                onSuccess = { tokens ->
+                    val updated = targetSrc.copy(
+                        auth = BookSourceAuth.OPDS_OAUTH,
+                        secret = tokens.accessToken,
+                        refreshToken = tokens.refreshToken.ifBlank { targetSrc.refreshToken },
+                        tokenUrl = session?.tokenUrl?.ifBlank { null } ?: targetSrc.tokenUrl,
+                        refreshUrl = session?.refreshUrl?.ifBlank { null } ?: targetSrc.refreshUrl,
+                        authDocId = session?.authDocId?.ifBlank { null }
+                            ?: params["id"]?.ifBlank { null }
+                            ?: targetSrc.authDocId,
+                        authDocUrl = session?.authDocUrl?.ifBlank { null } ?: targetSrc.authDocUrl,
+                    )
+                    val list = withContext(Dispatchers.IO) { bookSourceStore.upsert(updated) }
+                    _state.update { it.copy(bookSources = list, message = "Signed in to ${updated.name}") }
+                    if (session?.retryBook != null) {
+                        downloadExternalBook(session.retryBook)
+                    } else {
+                        browseExternalSource(session?.retryNavUrl, pushBreadcrumb = false)
+                    }
+                },
+                onFailure = { e ->
+                    _state.update { it.copy(message = "OPDS sign-in failed: ${e.message}") }
+                },
+            )
+            return@launch
+        }
+
+        // Handle Cloud Folder PKCE callback (Dropbox, OneDrive, Google Drive).
+        if (session == null || code.isNullOrBlank() || returnedState != session.state) {
             _state.update { it.copy(message = "Cloud sign-in was cancelled or failed") }
             pendingOAuthSession = null
             return@launch

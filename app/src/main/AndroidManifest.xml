@@ -128,7 +128,7 @@
                 <data android:mimeType="application/epub+zip" />
                 <data android:mimeType="application/octet-stream" />
             </intent-filter>
-            <!-- OAuth 2.0 PKCE callback for Dropbox, OneDrive, and Google Drive -->
+            <!-- OAuth 2.0 PKCE callback for Dropbox, OneDrive, Google Drive, and OPDS Auth -->
             <intent-filter>
                 <action android:name="android.intent.action.VIEW" />
                 <category android:name="android.intent.category.DEFAULT" />
@@ -137,6 +137,15 @@
                     android:scheme="bluecarrel"
                     android:host="oauth"
                     android:pathPrefix="/callback" />
+            </intent-filter>
+            <!-- Authentication for OPDS 1.0 shared OAuth callback URI (opds://authorize/) -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data
+                    android:scheme="opds"
+                    android:host="authorize" />
             </intent-filter>
         </activity>
 

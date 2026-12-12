@@ -60,6 +60,12 @@ data class Book(
     val drmLabel: String = "",
     /** Kobo entitlement UUID for Kobo download/progress sync. */
     val koboEntitlementId: String = "",
+    /** Base64 or hex SHA-256 LCP passphrase supplied by authenticated OPDS 2.0 feeds (Automatic Key Retrieval). */
+    val lcpHashedPassphrase: String = "",
+    /** External browser checkout URL (`http://opds-spec.org/acquisition/buy`) for unowned OPDS store titles. */
+    val buyUrl: String? = null,
+    /** Formatted store price (e.g. "USD 9.99") when advertised by an OPDS catalog. */
+    val priceLabel: String = "",
 ) {
     /**
      * Canonical kosync-safe reading progress key that survives metadata edits:

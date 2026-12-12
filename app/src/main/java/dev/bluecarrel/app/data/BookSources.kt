@@ -28,6 +28,7 @@ enum class BookSourceAuth(val label: String) {
     NONE("No auth"),
     BASIC("Username & password"),
     BEARER("Bearer token"),
+    OPDS_OAUTH("OPDS OAuth / Sign-in"),
 }
 
 /** Configuration for one external book source (OPDS, Cloud folder, SAF, or Kobo). */
@@ -47,6 +48,10 @@ data class BookSourceConfig(
     val userKey: String = "",
     val syncToken: String = "",
     val lcpEnabled: Boolean = false,
+    val authDocUrl: String = "",
+    val tokenUrl: String = "",
+    val refreshUrl: String = "",
+    val authDocId: String = "",
 ) {
     val isCloudFolder: Boolean
         get() = type == BookSourceType.DROPBOX ||
@@ -69,6 +74,7 @@ data class GenericOpdsPage(
     val navigation: List<OpdsNavLink> = emptyList(),
     val nextUrl: String? = null,
     val searchUrlTemplate: String? = null,
+    val authDocumentUrl: String? = null,
 )
 
 /** Persists configured external book sources in `filesDir/book-sources.json`. */
@@ -131,10 +137,19 @@ class BookSourceStore(private val file: File) {
                 url = "https://bookserver.archive.org/catalog/",
             ),
             BookSourceConfig(
+                id = "preset-ebooks-com",
+                name = "eBooks.com Bookshelf (OPDS + LCP)",
+                type = BookSourceType.OPDS,
+                url = "https://gateway.ebooks.com/library/v1/library",
+                auth = BookSourceAuth.OPDS_OAUTH,
+                lcpEnabled = true,
+            ),
+            BookSourceConfig(
                 id = "preset-readino-lcp",
                 name = "Readino (OPDS 2.0 + LCP)",
                 type = BookSourceType.OPDS,
                 url = "https://readino.com/api/v2/opds2",
+                auth = BookSourceAuth.OPDS_OAUTH,
                 lcpEnabled = true,
             ),
             BookSourceConfig(
@@ -166,6 +181,10 @@ class BookSourceStore(private val file: File) {
                         .put("user_key", s.userKey)
                         .put("sync_token", s.syncToken)
                         .put("lcp_enabled", s.lcpEnabled)
+                        .put("auth_doc_url", s.authDocUrl)
+                        .put("token_url", s.tokenUrl)
+                        .put("refresh_url", s.refreshUrl)
+                        .put("auth_doc_id", s.authDocId)
                 )
             }
             return JSONObject().put("version", 1).put("sources", arr).toString(2)
@@ -204,6 +223,10 @@ class BookSourceStore(private val file: File) {
                             userKey = o.optString("user_key"),
                             syncToken = o.optString("sync_token"),
                             lcpEnabled = o.optBoolean("lcp_enabled", false),
+                            authDocUrl = o.optString("auth_doc_url"),
+                            tokenUrl = o.optString("token_url"),
+                            refreshUrl = o.optString("refresh_url"),
+                            authDocId = o.optString("auth_doc_id"),
                         )
                     )
                 }
@@ -220,45 +243,116 @@ class BookSourceStore(private val file: File) {
  */
 class GenericOpdsClient(
     private val http: OkHttpClient,
-    private val source: BookSourceConfig,
+    private var source: BookSourceConfig,
+    private val onTokenRefreshed: (suspend (accessToken: String, refreshToken: String) -> Unit)? = null,
 ) {
     private fun request(url: String): Request {
         val b = Request.Builder()
             .url(url)
             .header(
                 "Accept",
-                "application/opds+json, application/atom+xml;profile=opds-catalog, application/atom+xml, */*;q=0.5"
+                "application/opds+json, application/opds-authentication+json, application/atom+xml;profile=opds-catalog, application/atom+xml, */*;q=0.5"
             )
             .header("User-Agent", "Bluecarrel/1.0")
-        if (source.url.isNotBlank() && HttpGuard.sameOrigin(url, source.url)) {
-            when (source.auth) {
-                BookSourceAuth.BASIC -> if (source.username.isNotBlank()) {
-                    b.header("Authorization", Credentials.basic(source.username, source.secret))
-                }
-                BookSourceAuth.BEARER -> if (source.secret.isNotBlank()) {
-                    b.header("Authorization", "Bearer ${source.secret}")
-                }
-                BookSourceAuth.NONE -> Unit
+        val sameOrigin = source.url.isNotBlank() && HttpGuard.sameOrigin(url, source.url)
+        val sameSite = source.url.isNotBlank() && HttpGuard.sameSite(url, source.url)
+        when (source.auth) {
+            BookSourceAuth.BASIC -> if (sameOrigin && source.username.isNotBlank()) {
+                b.header("Authorization", Credentials.basic(source.username, source.secret))
             }
+            BookSourceAuth.BEARER, BookSourceAuth.OPDS_OAUTH -> if ((sameOrigin || sameSite) && source.secret.isNotBlank()) {
+                b.header("Authorization", "Bearer ${source.secret}")
+            }
+            BookSourceAuth.NONE -> Unit
         }
         return b.build()
     }
 
-    suspend fun fetch(url: String = source.url): GenericOpdsPage = withContext(Dispatchers.IO) {
-        if (!HttpGuard.isHttps(url)) error("OPDS catalog must use https:// ($url)")
-        http.newCall(request(url)).execute().use { resp ->
-            if (!resp.isSuccessful) error("OPDS ${resp.code} from $url")
-            val contentType = resp.header("Content-Type").orEmpty().lowercase()
-            val bodyBytes = HttpGuard.CappedInputStream(resp.body!!.byteStream(), HttpGuard.OPDS_FEED_MAX, "OPDS feed")
-                .use { it.readBytes() }
-            val text = String(bodyBytes, Charsets.UTF_8).trimStart()
-            val isJson = contentType.contains("json") || text.startsWith("{")
-            if (isJson) {
-                parseOpds2Json(text, url, source.id)
-            } else {
-                parseOpds1Xml(bodyBytes.inputStream(), url, source.id)
+    private suspend fun tryRefreshToken(): Boolean {
+        val refresh = source.refreshToken.trim()
+        val endpoint = source.refreshUrl.ifBlank { source.tokenUrl }.trim()
+        if (refresh.isEmpty() || endpoint.isEmpty()) return false
+        val tokens = runCatching {
+            OpdsAuth.refreshAccessToken(
+                http = http,
+                refreshUrl = endpoint,
+                clientId = source.clientId.ifBlank { OpdsAuth.SHARED_CLIENT_ID },
+                refreshToken = refresh,
+            )
+        }.getOrNull() ?: return false
+        val nextRefresh = tokens.refreshToken.ifBlank { refresh }
+        source = source.copy(auth = BookSourceAuth.OPDS_OAUTH, secret = tokens.accessToken, refreshToken = nextRefresh)
+        onTokenRefreshed?.invoke(tokens.accessToken, nextRefresh)
+        return true
+    }
+
+    private suspend fun throwIfAuthChallenge(resp: okhttp3.Response, url: String) {
+        if (resp.code != 401 && resp.code != 403) return
+        val contentType = resp.header("Content-Type").orEmpty().lowercase()
+        val linkHeader = resp.header("Link")
+        val bodyText = runCatching { HttpGuard.string(resp, 256 * 1024, "OPDS auth response") }.getOrDefault("")
+        val directDoc = if (contentType.contains("opds-authentication") || bodyText.trimStart().startsWith("{")) {
+            OpdsAuth.parseDocument(bodyText, url)
+        } else null
+        if (directDoc != null) {
+            throw OpdsAuth.AuthRequiredException(directDoc, failedUrl = url, authDocUrl = source.authDocUrl.ifBlank { null })
+        }
+        val linkDocUrl = OpdsAuth.parseAuthDocLinkHeader(linkHeader, url)
+            ?: source.authDocUrl.takeIf { it.isNotBlank() && HttpGuard.isHttps(it) }
+        if (linkDocUrl != null) {
+            val fetched = runCatching { OpdsAuth.fetchAuthDocument(http, linkDocUrl) }.getOrNull()
+            if (fetched != null) {
+                throw OpdsAuth.AuthRequiredException(fetched, failedUrl = url, authDocUrl = linkDocUrl)
             }
         }
+        if (resp.code == 401 && resp.header("WWW-Authenticate").orEmpty().contains("basic", ignoreCase = true)) {
+            throw OpdsAuth.AuthRequiredException(
+                document = OpdsAuth.AuthDocument(
+                    id = url,
+                    title = source.name.ifBlank { "OPDS Sign-in" },
+                    description = "Enter your credentials for this catalog.",
+                    flows = listOf(OpdsAuth.AuthFlow(OpdsAuth.FlowType.BASIC, "http://opds-spec.org/auth/basic")),
+                ),
+                failedUrl = url,
+            )
+        }
+    }
+
+    suspend fun fetch(url: String = source.url): GenericOpdsPage = withContext(Dispatchers.IO) {
+        if (!HttpGuard.isHttps(url)) error("OPDS catalog must use https:// ($url)")
+        var retried = false
+        while (true) {
+            http.newCall(request(url)).execute().use { resp ->
+                if (resp.code == 401 && !retried && tryRefreshToken()) {
+                    retried = true
+                    return@use
+                }
+                if (resp.code == 401 || resp.code == 403) {
+                    throwIfAuthChallenge(resp, url)
+                    error("OPDS ${resp.code} from $url")
+                }
+                if (!resp.isSuccessful) error("OPDS ${resp.code} from $url")
+                val contentType = resp.header("Content-Type").orEmpty().lowercase()
+                val headerAuthDoc = OpdsAuth.parseAuthDocLinkHeader(resp.header("Link"), url)
+                val bodyBytes = HttpGuard.CappedInputStream(resp.body!!.byteStream(), HttpGuard.OPDS_FEED_MAX, "OPDS feed")
+                    .use { it.readBytes() }
+                val text = String(bodyBytes, Charsets.UTF_8).trimStart()
+                if (contentType.contains("opds-authentication")) {
+                    val doc = OpdsAuth.parseDocument(text, url)
+                    if (doc != null) throw OpdsAuth.AuthRequiredException(doc, failedUrl = url)
+                }
+                val isJson = contentType.contains("json") || text.startsWith("{")
+                val page = if (isJson) {
+                    parseOpds2Json(text, url, source.id)
+                } else {
+                    parseOpds1Xml(bodyBytes.inputStream(), url, source.id)
+                }
+                return@withContext if (page.authDocumentUrl == null && headerAuthDoc != null) {
+                    page.copy(authDocumentUrl = headerAuthDoc)
+                } else page
+            }
+        }
+        error("OPDS fetch failed for $url")
     }
 
     suspend fun search(templateUrl: String, query: String): GenericOpdsPage {
@@ -269,37 +363,49 @@ class GenericOpdsClient(
     suspend fun download(url: String, target: File, onProgress: (Long, Long) -> Unit = { _, _ -> }): File =
         withContext(Dispatchers.IO) {
             if (!HttpGuard.isHttps(url)) error("Download link must use https://")
-            http.newCall(request(url)).execute().use { resp ->
-                if (!resp.isSuccessful) error("Download ${resp.code} from $url")
-                val total = resp.body?.contentLength() ?: -1L
-                HttpGuard.checkDeclared(resp, HttpGuard.BOOK_MAX, "book download")
-                target.parentFile?.mkdirs()
-                val tmp = File(target.parentFile, ".${target.name}.${System.nanoTime()}.part")
-                try {
-                    HttpGuard.CappedInputStream(resp.body!!.byteStream(), HttpGuard.BOOK_MAX, "book download")
-                        .use { input ->
-                            tmp.outputStream().use { out ->
-                                val buf = ByteArray(16 * 1024)
-                                var got = 0L
-                                while (true) {
-                                    val n = input.read(buf)
-                                    if (n < 0) break
-                                    out.write(buf, 0, n)
-                                    got += n
-                                    onProgress(got, total)
+            var retried = false
+            while (true) {
+                http.newCall(request(url)).execute().use { resp ->
+                    if (resp.code == 401 && !retried && tryRefreshToken()) {
+                        retried = true
+                        return@use
+                    }
+                    if (resp.code == 401 || resp.code == 403) {
+                        throwIfAuthChallenge(resp, url)
+                        error("Download ${resp.code} from $url")
+                    }
+                    if (!resp.isSuccessful) error("Download ${resp.code} from $url")
+                    val total = resp.body?.contentLength() ?: -1L
+                    HttpGuard.checkDeclared(resp, HttpGuard.BOOK_MAX, "book download")
+                    target.parentFile?.mkdirs()
+                    val tmp = File(target.parentFile, ".${target.name}.${System.nanoTime()}.part")
+                    try {
+                        HttpGuard.CappedInputStream(resp.body!!.byteStream(), HttpGuard.BOOK_MAX, "book download")
+                            .use { input ->
+                                tmp.outputStream().use { out ->
+                                    val buf = ByteArray(16 * 1024)
+                                    var got = 0L
+                                    while (true) {
+                                        val n = input.read(buf)
+                                        if (n < 0) break
+                                        out.write(buf, 0, n)
+                                        got += n
+                                        onProgress(got, total)
+                                    }
                                 }
                             }
+                        if (!tmp.renameTo(target)) {
+                            tmp.copyTo(target, overwrite = true)
+                            tmp.delete()
                         }
-                    if (!tmp.renameTo(target)) {
-                        tmp.copyTo(target, overwrite = true)
+                        return@withContext target
+                    } catch (e: Exception) {
                         tmp.delete()
+                        throw e
                     }
-                    target
-                } catch (e: Exception) {
-                    tmp.delete()
-                    throw e
                 }
             }
+            error("Download failed for $url")
         }
 
     companion object {
@@ -324,6 +430,7 @@ class GenericOpdsClient(
             val books = mutableListOf<Book>()
             var nextUrl: String? = null
             var searchTemplate: String? = null
+            var authDocUrl: String? = null
 
             fun linkRels(l: JSONObject): List<String> {
                 val raw = l.opt("rel") ?: return emptyList()
@@ -336,13 +443,27 @@ class GenericOpdsClient(
                 }
             }
 
+            fun checkAuthHint(l: JSONObject) {
+                if (authDocUrl != null) return
+                val authObj = l.optJSONObject("properties")?.optJSONObject("authenticate")
+                val hintHref = authObj?.optString("href").orEmpty()
+                if (hintHref.isNotBlank()) {
+                    authDocUrl = resolveHref(baseUrl, hintHref)
+                }
+            }
+
             root.optJSONArray("links")?.let { links ->
                 for (i in 0 until links.length()) {
                     val l = links.optJSONObject(i) ?: continue
                     val rels = linkRels(l)
+                    val type = l.optString("type").lowercase()
                     val href = resolveHref(baseUrl, l.optString("href")) ?: continue
                     if ("next" in rels) nextUrl = href
                     if ("search" in rels) searchTemplate = href
+                    if (OpdsAuth.REL_AUTH_DOC in rels || type.contains("opds-authentication")) {
+                        authDocUrl = href
+                    }
+                    checkAuthHint(l)
                 }
             }
 
@@ -350,6 +471,7 @@ class GenericOpdsClient(
                 for (i in 0 until nav.length()) {
                     val item = nav.optJSONObject(i) ?: continue
                     val href = resolveHref(baseUrl, item.optString("href")) ?: continue
+                    checkAuthHint(item)
                     navigation += OpdsNavLink(
                         title = item.optString("title").ifBlank { href },
                         href = href,
@@ -371,6 +493,9 @@ class GenericOpdsClient(
 
                 var epubUrl: String? = null
                 var lcpUrl: String? = null
+                var lcpHashedPassphrase = ""
+                var buyUrl: String? = null
+                var priceLabel = ""
                 var sizeBytes = 0L
                 pub.optJSONArray("links")?.let { links ->
                     for (i in 0 until links.length()) {
@@ -378,21 +503,44 @@ class GenericOpdsClient(
                         val rels = linkRels(l)
                         val type = l.optString("type").lowercase()
                         val href = resolveHref(baseUrl, l.optString("href")) ?: continue
+                        val props = l.optJSONObject("properties")
+                        checkAuthHint(l)
                         if (rels.none { it.contains("acquisition") }) continue
+
+                        val isBuyLink = rels.any { it.endsWith("/buy") } &&
+                            (type.contains("text/html") || type.isEmpty())
+                        if (isBuyLink) {
+                            if (buyUrl == null) buyUrl = href
+                            val price = props?.optJSONObject("price")
+                            if (price != null && priceLabel.isBlank()) {
+                                val cur = price.optString("currency").trim()
+                                val valStr = price.opt("value")?.toString()?.trim().orEmpty()
+                                if (valStr.isNotBlank()) priceLabel = "$cur $valStr".trim()
+                            }
+                            continue
+                        }
+
+                        val hashed = props?.optString("lcp_hashed_passphrase").orEmpty().trim()
                         if (type.contains("lcp.license") || href.endsWith(".lcpl", ignoreCase = true)) {
-                            if (lcpUrl == null) lcpUrl = href
+                            if (lcpUrl == null) {
+                                lcpUrl = href
+                                if (hashed.isNotBlank()) lcpHashedPassphrase = hashed
+                            }
                         } else if (type.contains("epub") || href.endsWith(".epub", ignoreCase = true)) {
                             if (epubUrl == null) {
                                 epubUrl = href
                                 sizeBytes = l.optLong("length", 0L)
                             }
                         } else {
-                            // Indirect acquisition wrapping LCP + EPUB (common in OPDS 2.0 stores like Readino)
-                            val indirect = l.optJSONObject("properties")?.optJSONArray("indirectAcquisition")
+                            val indirect = props?.optJSONArray("indirectAcquisition")
                             if (indirect != null) {
                                 val str = indirect.toString().lowercase()
-                                if (str.contains("lcp") && lcpUrl == null) lcpUrl = href
-                                else if (str.contains("epub") && epubUrl == null) epubUrl = href
+                                if (str.contains("lcp") && lcpUrl == null) {
+                                    lcpUrl = href
+                                    if (hashed.isNotBlank()) lcpHashedPassphrase = hashed
+                                } else if (str.contains("epub") && epubUrl == null) {
+                                    epubUrl = href
+                                }
                             }
                         }
                     }
@@ -434,6 +582,9 @@ class GenericOpdsClient(
                     sourceType = BookSourceType.OPDS.name,
                     isLcp = isLcp,
                     drmLabel = if (isLcp) "Readium LCP" else "",
+                    lcpHashedPassphrase = lcpHashedPassphrase,
+                    buyUrl = buyUrl,
+                    priceLabel = priceLabel,
                 )
             }
 
@@ -450,6 +601,7 @@ class GenericOpdsClient(
                         for (j in 0 until links.length()) {
                             val l = links.optJSONObject(j) ?: continue
                             val href = resolveHref(baseUrl, l.optString("href")) ?: continue
+                            checkAuthHint(l)
                             if ("self" in linkRels(l) && gTitle.isNotBlank()) {
                                 navigation += OpdsNavLink(gTitle, href)
                             }
@@ -459,6 +611,7 @@ class GenericOpdsClient(
                         for (j in 0 until nav.length()) {
                             val item = nav.optJSONObject(j) ?: continue
                             val href = resolveHref(baseUrl, item.optString("href")) ?: continue
+                            checkAuthHint(item)
                             navigation += OpdsNavLink(
                                 title = item.optString("title").ifBlank { href },
                                 href = href,
@@ -480,6 +633,7 @@ class GenericOpdsClient(
                 navigation = navigation,
                 nextUrl = nextUrl,
                 searchUrlTemplate = searchTemplate,
+                authDocumentUrl = authDocUrl,
             )
         }
 

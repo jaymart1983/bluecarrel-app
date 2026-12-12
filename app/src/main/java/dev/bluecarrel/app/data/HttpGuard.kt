@@ -48,6 +48,37 @@ object HttpGuard {
     fun sameOrigin(url: String, configured: String): Boolean =
         url.toHttpUrlOrNull()?.let { sameOrigin(it, configured) } ?: false
 
+    /**
+     * True when [url] and [configured] are both HTTPS and share the same registrable site
+     * (e.g. `gateway.ebooks.com` and `download.ebooks.com`). Used for OPDS OAuth Bearer tokens
+     * where catalog and download endpoints live on sibling subdomains of the same store.
+     */
+    fun sameSite(url: HttpUrl, configured: String): Boolean {
+        val base = configured.trim().toHttpUrlOrNull() ?: return false
+        if (!url.isHttps || !base.isHttps) return false
+        if (url.host.equals(base.host, ignoreCase = true) && url.port == base.port) return true
+        val a = registrableDomain(url.host) ?: return false
+        val b = registrableDomain(base.host) ?: return false
+        return a.equals(b, ignoreCase = true)
+    }
+
+    fun sameSite(url: String, configured: String): Boolean =
+        url.toHttpUrlOrNull()?.let { sameSite(it, configured) } ?: false
+
+    private fun registrableDomain(host: String): String? {
+        val h = host.trim().trimEnd('.').lowercase()
+        if (h.isEmpty() || h == "localhost" || h.all { it.isDigit() || it == '.' } || h.contains(':')) return null
+        val parts = h.split('.')
+        if (parts.size < 2) return null
+        val twoPartTlds = setOf("co.uk", "org.uk", "ac.uk", "com.au", "net.au", "org.au", "co.nz", "co.jp", "com.br", "co.in")
+        val tail2 = "${parts[parts.size - 2]}.${parts[parts.size - 1]}"
+        return if (tail2 in twoPartTlds) {
+            if (parts.size >= 3) "${parts[parts.size - 3]}.$tail2" else null
+        } else {
+            tail2
+        }
+    }
+
     class TooLarge(what: String) : IOException("$what is too large")
 
     /** Refuses a body whose Content-Length is over [max]. */

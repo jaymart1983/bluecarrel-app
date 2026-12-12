@@ -331,4 +331,162 @@ class MultiSourceAndLcpTest {
         }
         return f
     }
+
+    @Test
+    fun `OpdsAuth parses eBooks_com and PKCE authentication documents, Link headers, and callbacks`() {
+        val ebooksAuthJson = """
+            {
+              "id": "https://auth.ebooks.com/opds-auth.json",
+              "title": "eBooks.com Authentication Required",
+              "description": "Sign in to view your bookshelf.",
+              "authentication": [
+                {
+                  "type": "http://opds-spec.org/auth/oauth/implicit",
+                  "links": [
+                    {"rel": "authenticate", "href": "https://auth.ebooks.com/connect/authorize?scope=bookshelf%20download", "type": "text/html"}
+                  ]
+                },
+                {
+                  "type": "http://opds-spec.org/auth/oauth/code",
+                  "links": [
+                    {"rel": "authenticate", "href": "https://auth.ebooks.com/oauth/authorize"},
+                    {"rel": "token", "href": "https://auth.ebooks.com/oauth/token"},
+                    {"rel": "refresh", "href": "https://auth.ebooks.com/oauth/token"}
+                  ]
+                }
+              ]
+            }
+        """.trimIndent()
+        val doc = OpdsAuth.parseDocument(ebooksAuthJson, "https://gateway.ebooks.com/library/v1/library")
+        assertNotNull(doc)
+        assertEquals(2, doc!!.flows.size)
+        // Prefers PKCE when both PKCE and Implicit are advertised.
+        assertEquals(OpdsAuth.FlowType.OAUTH_PKCE, doc.preferredFlow()!!.type)
+
+        val implicitFlow = doc.flows.first { it.type == OpdsAuth.FlowType.OAUTH_IMPLICIT }
+        val implicitUrl = OpdsAuth.buildAuthorizationUrl(
+            flow = implicitFlow,
+            clientId = OpdsAuth.SHARED_CLIENT_ID,
+            redirectUri = OpdsAuth.SHARED_CALLBACK_URI,
+            state = "st-123",
+        )
+        assertTrue(implicitUrl.contains("scope=bookshelf"))
+        assertTrue(implicitUrl.contains("response_type=token"))
+        assertTrue(implicitUrl.contains("redirect_uri=opds%3A%2F%2Fauthorize%2F"))
+
+        val pkceFlow = doc.flows.first { it.type == OpdsAuth.FlowType.OAUTH_PKCE }
+        val pkceUrl = OpdsAuth.buildAuthorizationUrl(
+            flow = pkceFlow,
+            clientId = OpdsAuth.SHARED_CLIENT_ID,
+            redirectUri = OpdsAuth.SHARED_CALLBACK_URI,
+            state = "st-456",
+            codeChallenge = "chal-abc",
+        )
+        assertTrue(pkceUrl.contains("response_type=code"))
+        assertTrue(pkceUrl.contains("code_challenge=chal-abc"))
+        assertTrue(pkceUrl.contains("code_challenge_method=S256"))
+
+        // Link header discovery
+        val linkHdr = """<https://auth.ebooks.com/auth.json>; rel="http://opds-spec.org/auth/document"; type="application/opds-authentication+json""""
+        assertEquals("https://auth.ebooks.com/auth.json", OpdsAuth.parseAuthDocLinkHeader(linkHdr, "https://gateway.ebooks.com/"))
+
+        // Query + URL fragment callback parsing
+        val fragParams = OpdsAuth.parseCallbackParams(
+            "opds://authorize/#access_token=tok_xyz&token_type=bearer&state=st-123"
+        )
+        assertEquals("tok_xyz", fragParams["access_token"])
+        assertEquals("st-123", fragParams["state"])
+        val queryParams = OpdsAuth.parseCallbackParams(
+            "opds://authorize/?code=abc999&state=st-456"
+        )
+        assertEquals("abc999", queryParams["code"])
+        assertEquals("st-456", queryParams["state"])
+    }
+
+    @Test
+    fun `OPDS 2_0 parses lcp_hashed_passphrase, buy links, auth hints, and Automatic Key Retrieval unlocks license`() {
+        val passphrase = "ebooks-reading-key"
+        val userKeyBytes = MessageDigest.getInstance("SHA-256").digest(passphrase.toByteArray(Charsets.UTF_8))
+        val hashedB64 = Base64.getEncoder().encodeToString(userKeyBytes)
+
+        val feedJson = """
+            {
+              "metadata": {"title": "eBooks.com Bookshelf"},
+              "links": [
+                {"rel": "http://opds-spec.org/auth/document", "href": "https://auth.ebooks.com/opds-auth.json", "type": "application/opds-authentication+json"}
+              ],
+              "publications": [
+                {
+                  "metadata": {"title": "Owned LCP Book", "author": "Author A"},
+                  "links": [
+                    {
+                      "rel": "http://opds-spec.org/acquisition",
+                      "type": "application/vnd.readium.lcp.license.v1.0+json",
+                      "href": "https://download.ebooks.com/v1/dl/book.lcpl",
+                      "properties": {
+                        "lcp_hashed_passphrase": "$hashedB64",
+                        "indirectAcquisition": [{"type": "application/epub+zip"}]
+                      }
+                    }
+                  ]
+                },
+                {
+                  "metadata": {"title": "Unowned Store Book", "author": "Author B"},
+                  "links": [
+                    {
+                      "rel": "http://opds-spec.org/acquisition/buy",
+                      "type": "text/html",
+                      "href": "https://readino.com/checkout/123",
+                      "properties": {
+                        "price": {"currency": "USD", "value": 12.99},
+                        "indirectAcquisition": [{"type": "application/vnd.readium.lcp.license.v1.0+json"}]
+                      }
+                    }
+                  ]
+                }
+              ]
+            }
+        """.trimIndent()
+        val page = GenericOpdsClient.parseOpds2Json(feedJson, "https://gateway.ebooks.com/library/v1/library", "preset-ebooks-com")
+        assertEquals("https://auth.ebooks.com/opds-auth.json", page.authDocumentUrl)
+        assertEquals(2, page.books.size)
+        val owned = page.books[0]
+        assertTrue(owned.isLcp)
+        assertEquals(hashedB64, owned.lcpHashedPassphrase)
+        assertNull(owned.buyUrl)
+
+        val unowned = page.books[1]
+        assertNull(unowned.downloadUrl)
+        assertEquals("https://readino.com/checkout/123", unowned.buyUrl)
+        assertEquals("USD 12.99", unowned.priceLabel)
+
+        // Verify Automatic Key Retrieval unlocks an LCP license using the base64 hashed passphrase
+        val licenseId = "lic-auto-key-1"
+        val contentKey = ByteArray(32) { (it * 5 + 1).toByte() }
+        val iv1 = ByteArray(16) { (it + 3).toByte() }
+        val iv2 = ByteArray(16) { (it + 21).toByte() }
+        val licJson = """
+            {
+              "id": "$licenseId",
+              "provider": "https://ebooks.com",
+              "encryption": {
+                "profile": "http://readium.org/lcp/basic-profile",
+                "content_key": {"encrypted_value": "${Base64.getEncoder().encodeToString(ReadiumLcp.encryptAes256CbcXmlEnc(userKeyBytes, iv2, contentKey))}"},
+                "user_key": {"text_hint": "Reading Key", "key_check": "${Base64.getEncoder().encodeToString(ReadiumLcp.encryptAes256CbcXmlEnc(userKeyBytes, iv1, licenseId.toByteArray()))}"}
+              }
+            }
+        """.trimIndent()
+        val parsedLic = ReadiumLcp.parseLicense(licJson)
+        val unlocked = ReadiumLcp.unlockWithHashedPassphrase(parsedLic, owned.lcpHashedPassphrase, "owned.epub")
+        assertArrayEquals(contentKey, unlocked.contentKeyBytes())
+
+        // Verify eBooks.com preset & HttpGuard.sameSite
+        val ebooksPreset = BookSourceStore.PRESETS.first { it.id == "preset-ebooks-com" }
+        assertEquals("https://gateway.ebooks.com/library/v1/library", ebooksPreset.url)
+        assertEquals(BookSourceAuth.OPDS_OAUTH, ebooksPreset.auth)
+        assertTrue(HttpGuard.sameSite("https://download.ebooks.com/v1/dl/book.lcpl", "https://gateway.ebooks.com/library/v1/library"))
+        assertFalse(HttpGuard.sameSite("https://evil-ebooks.com/dl/book.lcpl", "https://gateway.ebooks.com/library/v1/library"))
+        assertFalse(HttpGuard.sameSite("http://download.ebooks.com/v1/dl/book.lcpl", "https://gateway.ebooks.com/library/v1/library"))
+    }
 }
+
