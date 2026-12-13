@@ -39,6 +39,51 @@ class OpdsClient(
     suspend fun feed(path: String = "/new"): List<Book> = feedPage(path).books
 
     /**
+     * Fetches the full OPDS catalog across all `<link rel="next">` pages, bounded by
+     * [maxPages] and [maxBooks] to guard against runaway feeds.
+     */
+    suspend fun feedAll(
+        path: String = "/new",
+        maxPages: Int = 50,
+        maxBooks: Int = 5000,
+    ): List<Book> {
+        val first = feedPage(path)
+        return feedRemaining(first, maxPages = maxPages, maxBooks = maxBooks)
+    }
+
+    /**
+     * Walks `<link rel="next">` starting from an already-fetched [firstPage] and returns
+     * the deduplicated combined catalog across all pages.
+     */
+    suspend fun feedRemaining(
+        firstPage: OpdsPage,
+        maxPages: Int = 50,
+        maxBooks: Int = 5000,
+    ): List<Book> {
+        val byId = LinkedHashMap<String, Book>(firstPage.books.size * 2)
+        for (b in firstPage.books) {
+            byId.putIfAbsent(b.id, b)
+        }
+        var nextUrl = firstPage.nextUrl
+        var pageCount = 1
+        val visited = HashSet<String>()
+        while (!nextUrl.isNullOrBlank() && pageCount < maxPages && byId.size < maxBooks) {
+            if (!visited.add(nextUrl)) break
+            val page = runCatching { feedAt(nextUrl) }.getOrNull() ?: break
+            if (page.books.isEmpty()) break
+            var added = 0
+            for (b in page.books) {
+                if (byId.putIfAbsent(b.id, b) == null) added++
+                if (byId.size >= maxBooks) break
+            }
+            if (added == 0) break
+            nextUrl = page.nextUrl
+            pageCount++
+        }
+        return byId.values.toList()
+    }
+
+    /**
      * One feed page with the paging metadata the BLE Store needs: the reader
      * cannot show "page 3 of 40" — or even know a next page exists — without a
      * total, and OPDS only supplies one through OpenSearch's `totalResults`.
@@ -184,12 +229,12 @@ class OpdsClient(
             setInput(input, null)
         }
 
-        var id = ""; var title = ""; var author = ""; var description = ""
+        var id = ""; var title = ""; var authors = mutableListOf<String>(); var description = ""
         var download: String? = null; var cover: String? = null
         var format = "epub"; var size = 0L
         var publisher = ""; var language = ""; var published = ""
         var tags = mutableListOf<String>(); var series = ""; var seriesIndex = 0.0
-        var updated = ""
+        var updated = ""; var asin = ""; var isbn = ""
         var inEntry = false; var inAuthor = false
         var total = -1; var next: String? = null
 
@@ -205,24 +250,35 @@ class OpdsClient(
                 XmlPullParser.START_TAG -> when (parser.name) {
                     "entry" -> {
                         inEntry = true
-                        id = ""; title = ""; author = ""; description = ""
+                        id = ""; title = ""; authors = mutableListOf(); description = ""
                         download = null; cover = null; format = "epub"; size = 0L
                         publisher = ""; language = ""; published = ""
                         tags = mutableListOf(); series = ""; seriesIndex = 0.0
-                        updated = ""
+                        updated = ""; asin = ""; isbn = ""
                     }
                     "author" -> inAuthor = true
                     // Calibre-Web publishes these on every entry. Namespaces are
                     // matched by local name because parser.name is unprefixed for
                     // some feeds and "dc:publisher" for others.
-                    "publisher", "dc:publisher" ->
+                    "publisher", "dc:publisher", "dcterms:publisher" ->
                         if (inEntry) publisher = runCatching { parser.nextText().trim() }.getOrDefault("")
-                    "language", "dc:language" ->
+                    "language", "dc:language", "dcterms:language" ->
                         if (inEntry) language = runCatching { parser.nextText().trim() }.getOrDefault("")
-                    "issued", "dc:issued", "published" ->
+                    "issued", "dc:issued", "dcterms:issued", "published" ->
                         if (inEntry && published.isEmpty()) {
                             published = runCatching { parser.nextText().trim() }.getOrDefault("")
                         }
+                    "identifier", "dc:identifier", "dcterms:identifier" -> if (inEntry) {
+                        val rawId = runCatching { parser.nextText().trim() }.getOrDefault("")
+                        if (rawId.isNotEmpty()) {
+                            if (asin.isEmpty()) {
+                                CrossSourceBookIndex.extractAsin(rawId)?.let { asin = it }
+                            }
+                            if (isbn.isEmpty()) {
+                                CrossSourceBookIndex.extractIsbn(rawId)?.let { isbn = it }
+                            }
+                        }
+                    }
                     // <category term="…" label="Science Fiction"/> — self-closing,
                     // so the value is an attribute and nextText() must not be called.
                     "category" -> if (inEntry) {
@@ -248,7 +304,10 @@ class OpdsClient(
                     }
                     "id" -> if (inEntry) id = parser.nextText().trim()
                     "title" -> if (inEntry) title = parser.nextText().trim()
-                    "name" -> if (inEntry && inAuthor) author = parser.nextText().trim()
+                    "name" -> if (inEntry && inAuthor) {
+                        val a = parser.nextText().trim()
+                        if (a.isNotEmpty() && a !in authors) authors += a
+                    }
                     // Calibre-Web puts the book's comment in <summary>; some
                     // other OPDS servers use <content>. Take whichever is
                     // non-empty and strip the HTML Calibre allows in comments,
@@ -294,13 +353,16 @@ class OpdsClient(
                     "entry" -> {
                         inEntry = false
                         if (title.isNotEmpty() && download != null) {
+                            val joinedAuthor = authors.joinToString(" & ")
+                            // Keep filename compatible with previous last-author naming.
+                            val filenameAuthor = authors.lastOrNull().orEmpty()
                             books += Book(
                                 id = id.ifEmpty { download!! },
                                 title = title,
-                                author = author.ifEmpty { "Unknown" },
+                                author = joinedAuthor.ifEmpty { "Unknown" },
                                 downloadUrl = download,
                                 coverUrl = cover,
-                                filename = filenameFor(title, author),
+                                filename = filenameFor(title, filenameAuthor),
                                 description = description,
                                 format = format,
                                 sizeBytes = size,
@@ -313,6 +375,8 @@ class OpdsClient(
                                 series = series,
                                 seriesIndex = seriesIndex,
                                 updated = updated,
+                                asin = asin,
+                                isbn = isbn,
                             )
                         }
                     }

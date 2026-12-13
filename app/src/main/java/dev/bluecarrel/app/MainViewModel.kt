@@ -1199,6 +1199,9 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     private val bookLinks = BookLinkStore(app)
     /** The catalogue as the last refresh() loaded it, before any shelf aliasing. Relinks match against it. */
     private var catalogueBooks: List<Book> = emptyList()
+    /** Background job fetching OPDS pages 2..N of the CWA catalog for full cross-source matching. */
+    private var cwaFullCatalogJob: Job? = null
+    private var cwaFullCatalogLoadedAt: Long = 0L
     /** Last CarrelCast base URL already attempted via silent Store-entry catalog prefetch. */
     private var silentCarrelCastCatalogTriedUrl: String? = null
     private var relinkJob: Job? = null
@@ -2962,13 +2965,14 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         _state.value = _state.value.copy(loading = true, message = null)
 
         val result = runCatching {
-            traced<List<Book>>("catalogue", note = { "${it.size} books" }) {
-                OpdsClient(http, c.opdsUrl, c.username, c.password).feed(FEED_PATH)
+            traced<OpdsPage>("catalogue", note = { "${it.books.size} books" }) {
+                OpdsClient(http, c.opdsUrl, c.username, c.password).feedPage(FEED_PATH)
             }
         }
 
-        result.onSuccess { fetched ->
-            catalogueBooks = fetched
+        result.onSuccess { firstPage ->
+            val fetched = firstPage.books
+            catalogueBooks = mergeCatalogBooks(fetched, catalogueBooks)
             // A book the shelf holds under another name (a relinked reader file, or a
             // Calibre rename) is the same book: it is shown and updated under that name.
             val feedBooks = aliasToShelf(fetched)
@@ -3004,8 +3008,14 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                     }
                 }
             }
-            _state.value = _state.value.copy(rows = rows, cwaCatalogBooks = fetched, loading = false)
+            val mergedCatalog = mergeCatalogBooks(fetched, _state.value.cwaCatalogBooks)
+            _state.value = _state.value.copy(rows = rows, cwaCatalogBooks = mergedCatalog, loading = false)
             lastCatalogueAt = System.currentTimeMillis()
+            if (!firstPage.nextUrl.isNullOrBlank()) {
+                loadRemainingCwaCatalogPages(c, firstPage)
+            } else {
+                cwaFullCatalogLoadedAt = lastCatalogueAt
+            }
             // Did Calibre change a book this phone already holds?
             //
             // Compared against what was remembered when the book was saved: the
@@ -7717,11 +7727,61 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         },
     )
 
+    private fun mergeCatalogBooks(primary: List<Book>, existing: List<Book>): List<Book> {
+        if (existing.isEmpty()) return primary
+        val byId = LinkedHashMap<String, Book>(primary.size + existing.size)
+        for (b in primary) byId.putIfAbsent(b.id, b)
+        for (b in existing) byId.putIfAbsent(b.id, b)
+        return byId.values.toList()
+    }
+
+    /**
+     * Walks OPDS pages 2..N of the CWA catalog in the background so CarrelCast and other
+     * Store sources match against the entire Calibre library, not only page 1 of `/opds/new`.
+     */
+    private fun loadRemainingCwaCatalogPages(config: Config, firstPage: OpdsPage) {
+        if (!config.serverConfigured || firstPage.nextUrl.isNullOrBlank()) return
+        cwaFullCatalogJob?.cancel()
+        cwaFullCatalogJob = viewModelScope.launch(Dispatchers.IO) {
+            val all = runCatching {
+                OpdsClient(http, config.opdsUrl, config.username, config.password)
+                    .feedRemaining(firstPage)
+            }.getOrNull() ?: return@launch
+            if (all.size >= firstPage.books.size) {
+                catalogueBooks = all
+                cwaFullCatalogLoadedAt = System.currentTimeMillis()
+                _state.update { it.copy(cwaCatalogBooks = all) }
+            }
+        }
+    }
+
+    /** Ensures all pages of the configured CWA library are indexed for cross-source matching. */
+    private fun ensureFullCwaCatalogIndexed() {
+        val c = _state.value.config
+        if (!c.serverConfigured) return
+        if (cwaFullCatalogJob?.isActive == true) return
+        val now = System.currentTimeMillis()
+        if (cwaFullCatalogLoadedAt > 0L && (now - cwaFullCatalogLoadedAt) < 5 * 60_000L && _state.value.cwaCatalogBooks.isNotEmpty()) {
+            return
+        }
+        cwaFullCatalogJob = viewModelScope.launch(Dispatchers.IO) {
+            val all = runCatching {
+                OpdsClient(http, c.opdsUrl, c.username, c.password).feedAll(FEED_PATH)
+            }.getOrNull() ?: return@launch
+            if (all.isNotEmpty()) {
+                catalogueBooks = all
+                cwaFullCatalogLoadedAt = System.currentTimeMillis()
+                _state.update { it.copy(cwaCatalogBooks = all) }
+            }
+        }
+    }
+
     fun selectStoreSource(sourceId: String) {
         val chosen = _state.value.storeSources.firstOrNull { it.id == sourceId }
         if (chosen?.type == BookSourceType.CARRELCAST) {
             val alreadySelected = _state.value.activeStoreSourceId == sourceId
             _state.update { it.copy(activeStoreSourceId = sourceId) }
+            ensureFullCwaCatalogIndexed()
             selectCarrelCastSource(sourceId, reloadCatalog = !alreadySelected || _state.value.remote.catalogBooks.isEmpty())
             return
         }
@@ -7742,6 +7802,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         if (sourceId == "cwa") {
             refresh()
         } else {
+            ensureFullCwaCatalogIndexed()
             browseExternalSource()
         }
     }
@@ -9272,6 +9333,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun loadCarrelCastCatalog(sync: Boolean = false, silent: Boolean = false) = viewModelScope.launch {
+        ensureFullCwaCatalogIndexed()
         val client = remoteClientOrNull()
         if (client == null) {
             if (!silent) {

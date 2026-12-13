@@ -141,4 +141,59 @@ class SourceBookLinkStoreTest {
         assertFalse(resolved!!.autoMatched)
         assertEquals("Fourth Wing (Special Edition)", resolved.cwaTitle)
     }
+
+    @Test
+    fun reversedMultiAuthorAndKindleSubtitlesMatchCwa() {
+        val cwaAcademy = Book(
+            id = "urn:uuid:22222222-3333-4444-5555-666666666666",
+            title = "The Academy (The Academy Series)",
+            author = "Shelby Cunningham & Elin Hilderbrand",
+            downloadUrl = "https://cwa.example.com/opds/download/172/epub/",
+            coverUrl = "https://cwa.example.com/opds/cover/172",
+            filename = "The Academy.epub",
+        )
+        val ccAcademy = CarrelCastCatalogBook(
+            id = "kindle:B0DSVHBKVF",
+            site = "kindle",
+            title = "The Academy: A Novel (The Academy Series Book 1)",
+            author = "Hilderbrand, Elin; Cunningham, Shelby",
+        )
+        val cwaAcotar = Book(
+            id = "urn:uuid:33333333-4444-5555-6666-777777777777",
+            title = "A Court of Splintered Harmony (A Court of Thorns and Roses)",
+            author = "Sarah J. Maas",
+            downloadUrl = "https://cwa.example.com/opds/download/223/epub/",
+            coverUrl = "https://cwa.example.com/opds/cover/223",
+            filename = "A Court of Splintered Harmony.epub",
+        )
+        val ccAcotar = CarrelCastCatalogBook(
+            id = "kindle:B0GR711WBV",
+            site = "kindle",
+            title = "A Court of Splintered Harmony: The Valkyrie Cycle, Movement I (A Court of Thorns and Roses Book 6)",
+            author = "Maas, Sarah J.",
+        )
+
+        val index = CrossSourceBookIndex.fromStoreState(
+            cwaConfigured = true,
+            cwaBooks = listOf(cwaAcademy, cwaAcotar),
+            externalSourceBooksCache = emptyMap(),
+            bookSources = emptyList(),
+            carrelCastBooks = listOf(ccAcademy, ccAcotar),
+            carrelCastSourceId = "cc-1",
+        )
+
+        assertEquals(listOf("Calibre"), index.otherSourcesFor("cc-1", ccAcademy))
+        assertEquals(listOf("CarrelCast"), index.otherSourcesFor(CrossSourceBookIndex.CWA_SOURCE_ID, cwaAcademy))
+        assertEquals(listOf("Calibre"), index.otherSourcesFor("cc-1", ccAcotar))
+
+        val matchedAcademy = CrossSourceBookIndex.resolveCwaLink(
+            sourceId = "cc-1",
+            book = ccAcademy,
+            manualLinks = emptyMap(),
+            cwaBooks = listOf(cwaAcademy, cwaAcotar),
+        )
+        assertNotNull(matchedAcademy)
+        assertEquals(cwaAcademy.id, matchedAcademy!!.cwaBookId)
+        assertEquals("https://cwa.example.com/opds/cover/172", matchedAcademy.cwaCoverUrl)
+    }
 }

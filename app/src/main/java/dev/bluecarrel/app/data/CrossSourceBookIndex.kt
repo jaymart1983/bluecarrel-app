@@ -62,13 +62,13 @@ class CrossSourceBookIndex(
 
             val normTitle = normalizeTitle(ref.title)
             if (normTitle.isNotEmpty()) {
-                val normAuthor = normalizeAuthor(ref.author)
-                if (normAuthor.isNotEmpty()) {
+                val normAuthors = normalizeAuthors(ref.author)
+                for (normAuthor in normAuthors) {
                     byTitleAuthor.getOrPut("$normTitle|$normAuthor") { LinkedHashSet() }.add(tag)
                 }
                 if (normTitle.length >= MIN_TITLE_ONLY_LENGTH) {
                     byTitleAny.getOrPut(normTitle) { LinkedHashSet() }.add(tag)
-                    if (normAuthor.isEmpty()) {
+                    if (normAuthors.isEmpty()) {
                         byTitleNoAuthor.getOrPut(normTitle) { LinkedHashSet() }.add(tag)
                     }
                 }
@@ -106,9 +106,11 @@ class CrossSourceBookIndex(
 
         val normTitle = normalizeTitle(title)
         if (normTitle.isNotEmpty()) {
-            val normAuthor = normalizeAuthor(author)
-            if (normAuthor.isNotEmpty()) {
-                collect(byTitleAuthor["$normTitle|$normAuthor"])
+            val normAuthors = normalizeAuthors(author)
+            if (normAuthors.isNotEmpty()) {
+                for (normAuthor in normAuthors) {
+                    collect(byTitleAuthor["$normTitle|$normAuthor"])
+                }
                 if (normTitle.length >= MIN_TITLE_ONLY_LENGTH) {
                     collect(byTitleNoAuthor[normTitle])
                 }
@@ -255,27 +257,34 @@ class CrossSourceBookIndex(
             return s
         }
 
+        private val MULTI_AUTHOR_SPLIT_RE = Regex("\\s*(?:;|\\s&\\s|\\sand\\s|\\s/\\s|\\|)\\s*", RegexOption.IGNORE_CASE)
+
+        /**
+         * Normalizes every co-author in [raw] to their surname token so multi-author books
+         * match regardless of co-author ordering (e.g. `"Hilderbrand, Elin; Cunningham, Shelby"`
+         * vs `"Cunningham, Shelby & Hilderbrand, Elin"`).
+         */
+        fun normalizeAuthors(raw: String): Set<String> {
+            val cleaned = stripDiacritics(raw.lowercase(Locale.ROOT)).trim()
+            if (cleaned.isEmpty() || cleaned in BLANK_AUTHOR_SENTINELS) return emptySet()
+            val out = LinkedHashSet<String>()
+            for (part in MULTI_AUTHOR_SPLIT_RE.split(cleaned)) {
+                val surname = normalizeSingleAuthor(part)
+                if (surname.isNotEmpty()) out.add(surname)
+            }
+            return out
+        }
+
         /**
          * Normalizes an author to its primary last-name token so `"Last, First"` and
          * `"First Last"` (as well as multi-author strings and accents) align cleanly.
          * Returns `""` for blank or sentinel values like `"Unknown"`.
          */
-        fun normalizeAuthor(raw: String): String {
-            var s = stripDiacritics(raw.lowercase(Locale.ROOT)).trim()
-            if (s.isEmpty() || s in BLANK_AUTHOR_SENTINELS) return ""
+        fun normalizeAuthor(raw: String): String = normalizeAuthors(raw).firstOrNull().orEmpty()
 
-            var cutIdx = -1
-            for (sep in MULTI_AUTHOR_SEPARATORS) {
-                val idx = s.indexOf(sep)
-                if (idx >= 0 && (cutIdx < 0 || idx < cutIdx)) {
-                    cutIdx = idx
-                }
-            }
-            if (cutIdx >= 0) {
-                s = s.substring(0, cutIdx).trim()
-            }
+        private fun normalizeSingleAuthor(raw: String): String {
+            val s = raw.trim()
             if (s.isEmpty() || s in BLANK_AUTHOR_SENTINELS) return ""
-
             val primaryPart = if (',' in s) s.substringBefore(',').trim() else s
             val cleaned = APOSTROPHE_RE.replace(primaryPart, "")
             val tokens = NON_ALNUM_RE.split(cleaned).filter { it.isNotEmpty() }.toMutableList()
@@ -440,17 +449,18 @@ class CrossSourceBookIndex(
 
             val normTitle = normalizeTitle(title)
             if (normTitle.isEmpty()) return null
-            val normAuthor = normalizeAuthor(author)
+            val normAuthors = normalizeAuthors(author)
 
-            if (normAuthor.isNotEmpty()) {
+            if (normAuthors.isNotEmpty()) {
                 for (b in cwaBooks) {
-                    if (normalizeTitle(b.title) == normTitle && normalizeAuthor(b.author) == normAuthor) {
-                        return b
+                    if (normalizeTitle(b.title) == normTitle) {
+                        val cwaAuthors = normalizeAuthors(b.author)
+                        if (cwaAuthors.any { it in normAuthors }) return b
                     }
                 }
                 if (normTitle.length >= MIN_TITLE_ONLY_LENGTH) {
                     for (b in cwaBooks) {
-                        if (normalizeTitle(b.title) == normTitle && normalizeAuthor(b.author).isEmpty()) {
+                        if (normalizeTitle(b.title) == normTitle && normalizeAuthors(b.author).isEmpty()) {
                             return b
                         }
                     }
