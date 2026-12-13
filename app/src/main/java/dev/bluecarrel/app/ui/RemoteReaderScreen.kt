@@ -1617,12 +1617,14 @@ fun CarrelCastAdminModal(
 fun CarrelCastStorePane(
     vm: MainViewModel,
     state: UiState,
+    otherSourcesFor: (CarrelCastCatalogBook) -> List<String> = { emptyList() },
     onOpenCarrelCastAdmin: () -> Unit,
     onOpenSources: () -> Unit,
 ) {
     val remote = state.remote
     val activeSource = state.activeStoreCarrelCastSource
     var filter by remember(state.activeStoreSourceId) { mutableStateOf("") }
+    var readerModalBook by remember(state.activeStoreSourceId) { mutableStateOf<CarrelCastCatalogBook?>(null) }
 
     LaunchedEffect(state.activeStoreSourceId) {
         if (activeSource != null && remote.catalogBooks.isEmpty() && !remote.catalogLoading) {
@@ -1801,8 +1803,13 @@ fun CarrelCastStorePane(
                             preparing = book.id in remote.preparingBookIds,
                             readerConnected = state.connected && state.authorized,
                             supportsBceBook = state.readerSupportsBceV1,
+                            alsoInSources = otherSourcesFor(book),
                             loadCover = { url -> vm.loadCarrelCastCover(url) },
-                            onPrepare = { vm.prepareCarrelCastBook(book) },
+                            onOpenBook = {
+                                readerModalBook = book
+                                vm.openCarrelCastBook(book)
+                            },
+                            onPrepare = { vm.prepareCarrelCastCatalogBook(book) },
                             onPullCached = { jid -> vm.pullRemoteJob(jid) },
                             onSendBce = { jid -> vm.sendCachedBceToReader(jid) },
                         )
@@ -1812,8 +1819,18 @@ fun CarrelCastStorePane(
             }
         }
     }
+
+    readerModalBook?.let { selectedBook ->
+        CarrelCastBookReaderModal(
+            book = selectedBook,
+            vm = vm,
+            state = state,
+            onDismiss = { readerModalBook = null },
+        )
+    }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun CarrelCastCatalogBookRow(
     book: CarrelCastCatalogBook,
@@ -1821,7 +1838,9 @@ private fun CarrelCastCatalogBookRow(
     preparing: Boolean,
     readerConnected: Boolean,
     supportsBceBook: Boolean,
+    alsoInSources: List<String> = emptyList(),
     loadCover: suspend (String) -> Bitmap?,
+    onOpenBook: () -> Unit,
     onPrepare: () -> Unit,
     onPullCached: (String) -> Unit,
     onSendBce: (String) -> Unit,
@@ -1862,6 +1881,7 @@ private fun CarrelCastCatalogBookRow(
     Row(
         modifier = Modifier
             .fillMaxWidth()
+            .clickable(onClick = onOpenBook)
             .padding(horizontal = 14.dp, vertical = 10.dp),
         horizontalArrangement = Arrangement.spacedBy(12.dp),
         verticalAlignment = Alignment.CenterVertically,
@@ -1910,14 +1930,15 @@ private fun CarrelCastCatalogBookRow(
                     overflow = TextOverflow.Ellipsis,
                 )
             }
-            Row(
+            FlowRow(
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
-                verticalAlignment = Alignment.CenterVertically,
+                verticalArrangement = Arrangement.spacedBy(4.dp),
             ) {
                 if (book.site.isNotBlank()) {
                     Surface(
                         shape = RoundedCornerShape(4.dp),
                         color = MaterialTheme.colorScheme.secondaryContainer,
+                        modifier = Modifier.align(Alignment.CenterVertically),
                     ) {
                         Text(
                             book.site,
@@ -1928,12 +1949,19 @@ private fun CarrelCastCatalogBookRow(
                         )
                     }
                 }
+                if (alsoInSources.isNotEmpty()) {
+                    CrossSourceBadge(
+                        sources = alsoInSources,
+                        modifier = Modifier.align(Alignment.CenterVertically),
+                    )
+                }
                 Text(
                     statusText,
                     style = MaterialTheme.typography.labelSmall,
                     color = statusColor,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.align(Alignment.CenterVertically),
                 )
             }
         }
@@ -1974,4 +2002,456 @@ private fun CarrelCastCatalogBookRow(
         }
     }
 }
+
+/**
+ * Dedicated full-screen CarrelCast Book Reader & Preview modal launched when tapping
+ * a book row in [CarrelCastStorePane]. Lets the user read/flip pages live, tune text
+ * size and DPI against the paired reader's aspect ratio, send a 1-bit BMP preview to
+ * the reader, and kick off encrypted `.bce` capture + BLE sync.
+ */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun CarrelCastBookReaderModal(
+    book: CarrelCastCatalogBook,
+    vm: MainViewModel,
+    state: UiState,
+    onDismiss: () -> Unit,
+) {
+    val remote = state.remote
+    val frame by vm.remoteFrame.collectAsStateWithLifecycle()
+    val liveBook = remote.catalogBooks.firstOrNull { it.id == book.id } ?: book
+    val cachedJob = liveBook.jobId?.let { jid ->
+        remote.jobs.firstOrNull { it.jobId == jid }
+    }
+
+    var manualKeyboardOpen by remember { mutableStateOf(false) }
+    var manualKeyboardSeq by remember { mutableLongStateOf(0L) }
+    val inputFocus = remote.inputFocus
+    val keyboardBarOpen = manualKeyboardOpen || (inputFocus?.focused == true)
+    val keyboardController = LocalSoftwareKeyboardController.current
+
+    val latestStreamState by rememberUpdatedState(remote.streamState)
+    val handleDismiss = {
+        if (latestStreamState != RemoteStreamState.PAUSED_FOR_CAPTURE) {
+            vm.stopRemoteStream(pausedForCapture = false)
+        }
+        onDismiss()
+    }
+
+    LaunchedEffect(keyboardBarOpen) {
+        if (!keyboardBarOpen) {
+            keyboardController?.hide()
+        }
+    }
+
+    DisposableEffect(Unit) {
+        onDispose {
+            if (latestStreamState != RemoteStreamState.PAUSED_FOR_CAPTURE) {
+                vm.stopRemoteStream(pausedForCapture = false)
+            }
+        }
+    }
+
+    val preparing = liveBook.id in remote.preparingBookIds
+    val pagesCaptured = maxOf(liveBook.pagesCaptured, cachedJob?.serverPages ?: 0)
+    val isCapturing = preparing ||
+        cachedJob?.isServerActive == true ||
+        liveBook.status.equals("capturing", ignoreCase = true) ||
+        liveBook.status.equals("preparing", ignoreCase = true) ||
+        liveBook.status.equals("running", ignoreCase = true) ||
+        liveBook.status.equals("queued", ignoreCase = true)
+    val isPulling = cachedJob?.pulling == true
+    val isOnReader = cachedJob?.bceSentToReader == true ||
+        (cachedJob != null && cachedJob.complete && cachedJob.phoneCachedPages > 0 &&
+            cachedJob.readerSentPages >= cachedJob.phoneCachedPages)
+    val isReadyOnPhone = !isOnReader && (
+        cachedJob?.hasBceBook == true ||
+            (cachedJob != null && cachedJob.complete && cachedJob.phoneCachedPages > 0) ||
+            liveBook.complete
+        )
+    val readerConnected = state.connected && state.authorized
+    val supportsBceBook = state.readerSupportsBceV1
+
+    var sliderScale by remember(remote.display.fontScale) { mutableFloatStateOf(remote.display.fontScale) }
+    val scalePercent = (sliderScale * 100f).roundToInt()
+
+    Dialog(
+        onDismissRequest = handleDismiss,
+        properties = DialogProperties(
+            usePlatformDefaultWidth = false,
+            decorFitsSystemWindows = false,
+        ),
+    ) {
+        Scaffold(
+            modifier = Modifier.fillMaxSize(),
+            topBar = {
+                TopAppBar(
+                    navigationIcon = {
+                        IconButton(onClick = handleDismiss) {
+                            Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Close reader preview")
+                        }
+                    },
+                    title = {
+                        Column {
+                            Text(
+                                liveBook.title,
+                                style = MaterialTheme.typography.titleMedium,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            if (liveBook.author.isNotBlank()) {
+                                Text(
+                                    liveBook.author,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                        }
+                    },
+                    actions = {
+                        FilterChip(
+                            selected = remote.preview1Bit,
+                            onClick = { vm.setRemotePreview1Bit(!remote.preview1Bit) },
+                            label = { Text("E-Ink 1-Bit") },
+                            leadingIcon = if (remote.preview1Bit) {
+                                { Icon(Icons.Default.Check, contentDescription = null, modifier = Modifier.size(16.dp)) }
+                            } else null,
+                            modifier = Modifier.padding(end = 8.dp),
+                        )
+                    },
+                )
+            },
+            bottomBar = {
+                Surface(
+                    tonalElevation = 3.dp,
+                    shadowElevation = 4.dp,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .navigationBarsPadding()
+                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        if (!state.canSendPreviewBmp) {
+                            Text(
+                                "Connect your paired reader to preview on e-ink or auto-sync.",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            OutlinedButton(
+                                onClick = { vm.sendCurrentRemoteFrameAsBmp() },
+                                enabled = state.canSendPreviewBmp && !remote.sendingPreviewBmp && frame != null,
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp),
+                                modifier = Modifier.weight(1f),
+                            ) {
+                                if (remote.sendingPreviewBmp) {
+                                    CircularProgressIndicator(Modifier.size(14.dp), strokeWidth = 2.dp)
+                                    Spacer(Modifier.width(6.dp))
+                                }
+                                Text(
+                                    "Preview on Reader",
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+
+                            when {
+                                isCapturing -> {
+                                    Button(
+                                        onClick = {},
+                                        enabled = false,
+                                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp),
+                                        modifier = Modifier.weight(1f),
+                                    ) {
+                                        CircularProgressIndicator(Modifier.size(14.dp), strokeWidth = 2.dp)
+                                        Spacer(Modifier.width(6.dp))
+                                        Text(
+                                            if (pagesCaptured > 0) "Capturing ($pagesCaptured)…" else "Capturing…",
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
+                                }
+                                cachedJob?.hasBceBook == true && readerConnected && supportsBceBook -> {
+                                    Button(
+                                        onClick = { vm.sendCachedBceToReader(cachedJob.jobId) },
+                                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp),
+                                        modifier = Modifier.weight(1f),
+                                    ) {
+                                        Text(
+                                            if (isOnReader) "Resend to Reader" else "Send to Reader",
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
+                                }
+                                cachedJob != null && cachedJob.needsPhonePull && !cachedJob.pulling -> {
+                                    Button(
+                                        onClick = { vm.pullRemoteJob(cachedJob.jobId) },
+                                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp),
+                                        modifier = Modifier.weight(1f),
+                                    ) {
+                                        Text(
+                                            "Download",
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
+                                }
+                                else -> {
+                                    Button(
+                                        onClick = { vm.prepareCarrelCastCatalogBook(liveBook) },
+                                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp),
+                                        modifier = Modifier.weight(1f),
+                                    ) {
+                                        Text(
+                                            "Send to Reader",
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+        ) { pad ->
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(pad)
+                    .consumeWindowInsets(pad)
+                    .imePadding()
+                    .verticalScroll(rememberScrollState())
+                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                // 1. Live readable viewport with full tap/swipe pass-through
+                RemotePreviewViewport(
+                    frame = frame,
+                    display = remote.display,
+                    streamState = remote.streamState,
+                    preview1Bit = remote.preview1Bit,
+                    onInput = { vm.sendRemoteInput(it) },
+                    onResumePreview = { vm.startRemoteStream() },
+                )
+
+                // 2. Prev/Next page buttons + Keyboard & Reconnect shortcuts
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    OutlinedButton(
+                        onClick = { vm.sendRemoteInput(RemoteInput.Key(RemoteReaderProtocol.KEYCODE_VOL_UP)) },
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        Icon(
+                            Icons.AutoMirrored.Filled.KeyboardArrowLeft,
+                            contentDescription = "Previous page",
+                            modifier = Modifier.size(18.dp),
+                        )
+                        Spacer(Modifier.width(2.dp))
+                        Text("Prev Page", maxLines = 1)
+                    }
+                    OutlinedButton(
+                        onClick = { vm.sendRemoteInput(RemoteInput.Key(RemoteReaderProtocol.KEYCODE_VOL_DOWN)) },
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        Text("Next Page", maxLines = 1)
+                        Spacer(Modifier.width(2.dp))
+                        Icon(
+                            Icons.AutoMirrored.Filled.KeyboardArrowRight,
+                            contentDescription = "Next page",
+                            modifier = Modifier.size(18.dp),
+                        )
+                    }
+                    FilledTonalIconButton(
+                        onClick = {
+                            if (keyboardBarOpen) {
+                                manualKeyboardOpen = false
+                                vm.clearRemoteInputFocus()
+                                keyboardController?.hide()
+                            } else {
+                                manualKeyboardOpen = true
+                                manualKeyboardSeq++
+                            }
+                        },
+                    ) {
+                        Icon(Icons.Default.Edit, contentDescription = "Toggle keyboard")
+                    }
+                    if (remote.streamState == RemoteStreamState.ERROR ||
+                        remote.streamState == RemoteStreamState.DISCONNECTED
+                    ) {
+                        FilledTonalIconButton(onClick = { vm.startRemoteStream() }) {
+                            Icon(Icons.Default.Refresh, contentDescription = "Reconnect preview")
+                        }
+                    }
+                }
+
+                // 3. Auto-pop inline keyboard bar when a remote input focuses or Keyboard is tapped
+                if (keyboardBarOpen) {
+                    RemoteInlineKeyboardBar(
+                        inputFocus = inputFocus,
+                        manualOpenSeq = manualKeyboardSeq,
+                        keyboardBarOpen = keyboardBarOpen,
+                        onSend = { text, submitEnter -> vm.sendRemoteText(text, submitEnter) },
+                        onBackspace = { vm.sendRemoteInput(RemoteInput.Key(RemoteReaderProtocol.KEYCODE_BACKSPACE)) },
+                        onClose = {
+                            manualKeyboardOpen = false
+                            vm.clearRemoteInputFocus()
+                            keyboardController?.hide()
+                        },
+                    )
+                }
+
+                // 4. Compact live Text Size & Zoom (DPI) controls
+                OutlinedCard(Modifier.fillMaxWidth()) {
+                    Column(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Text("Text Size ($scalePercent%)", style = MaterialTheme.typography.labelLarge)
+                            TextButton(
+                                onClick = { vm.setRemoteTextSize(action = "reset") },
+                                enabled = !remote.busy,
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                            ) { Text("Reset") }
+                        }
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            OutlinedButton(
+                                onClick = { vm.setRemoteTextSize(action = "smaller") },
+                                enabled = !remote.busy && remote.display.fontScale > RemoteReaderProtocol.MIN_FONT_SCALE,
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                            ) { Text("A-", fontWeight = FontWeight.Bold) }
+
+                            Slider(
+                                value = sliderScale,
+                                onValueChange = { sliderScale = RemoteReaderProtocol.clampFontScale(it) },
+                                onValueChangeFinished = { vm.setRemoteTextSize(fontScale = sliderScale) },
+                                valueRange = RemoteReaderProtocol.MIN_FONT_SCALE..RemoteReaderProtocol.MAX_FONT_SCALE,
+                                steps = 12,
+                                enabled = !remote.busy,
+                                modifier = Modifier.weight(1f),
+                            )
+
+                            OutlinedButton(
+                                onClick = { vm.setRemoteTextSize(action = "larger") },
+                                enabled = !remote.busy && remote.display.fontScale < RemoteReaderProtocol.MAX_FONT_SCALE,
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                            ) { Text("A+", fontWeight = FontWeight.Bold) }
+                        }
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Text(
+                                "Zoom (${remote.display.dpi} dpi)",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                OutlinedButton(
+                                    onClick = {
+                                        vm.setRemoteTextSize(
+                                            dpi = RemoteReaderProtocol.clampDpi(
+                                                remote.display.dpi - RemoteReaderProtocol.DPI_STEP
+                                            )
+                                        )
+                                    },
+                                    enabled = !remote.busy && remote.display.dpi > RemoteReaderProtocol.MIN_DPI,
+                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 2.dp),
+                                ) { Text("−") }
+                                OutlinedButton(
+                                    onClick = {
+                                        vm.setRemoteTextSize(
+                                            dpi = RemoteReaderProtocol.clampDpi(
+                                                remote.display.dpi + RemoteReaderProtocol.DPI_STEP
+                                            )
+                                        )
+                                    },
+                                    enabled = !remote.busy && remote.display.dpi < RemoteReaderProtocol.MAX_DPI,
+                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 2.dp),
+                                ) { Text("+") }
+                            }
+                        }
+                    }
+                }
+
+                // 5. Live capture & sync progress summary when active or cached
+                if (isCapturing || isPulling || isReadyOnPhone || isOnReader) {
+                    val progressNote = when {
+                        isOnReader -> "Synced to reader"
+                        isCapturing -> buildString {
+                            append("Capturing")
+                            if (pagesCaptured > 0) append(" $pagesCaptured pages")
+                            if (cachedJob != null && cachedJob.phoneCachedPages > 0) {
+                                append(" · ${cachedJob.phoneCachedPages} cached on phone")
+                            }
+                            append("…")
+                        }
+                        cachedJob?.pulling == true ->
+                            "Downloading to phone (${cachedJob.phoneCachedPages}/${cachedJob.serverPages} pages)…"
+                        isReadyOnPhone -> if (cachedJob?.hasBceBook == true) {
+                            "Encrypted .bce ready on phone"
+                        } else {
+                            "Ready on phone ($pagesCaptured pages)"
+                        }
+                        else -> ""
+                    }
+                    if (progressNote.isNotEmpty()) {
+                        Surface(
+                            shape = RoundedCornerShape(8.dp),
+                            color = MaterialTheme.colorScheme.surfaceVariant,
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                Text(
+                                    progressNote,
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = if (isOnReader) STATUS_GREEN else MaterialTheme.colorScheme.primary,
+                                )
+                                if (isCapturing || isPulling) {
+                                    LinearProgressIndicator(Modifier.fillMaxWidth())
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 

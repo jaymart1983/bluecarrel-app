@@ -444,8 +444,12 @@ data class UiState(
     val bookSources: List<BookSourceConfig> = emptyList(),
     /** Selected Store source: "cwa" for Calibre-Web Automated or a [BookSourceConfig.id]. */
     val activeStoreSourceId: String = "cwa",
+    /** Full CWA catalog fetched by the last refresh, retained across searches for cross-source matching. */
+    val cwaCatalogBooks: List<Book> = emptyList(),
     /** Books currently displayed from a non-CWA Store source. */
     val externalBooks: List<Book> = emptyList(),
+    /** Cached books per external source id (OPDS, Kobo, Cloud Folders, SAF) for cross-source badges. */
+    val externalSourceBooksCache: Map<String, List<Book>> = emptyMap(),
     /** Navigable shelves/categories for an active OPDS 1.2/2.0 source. */
     val externalNav: List<OpdsNavLink> = emptyList(),
     /** Breadcrumb stack of OPDS URLs visited in the current external source. */
@@ -1168,6 +1172,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     private val bookLinks = BookLinkStore(app)
     /** The catalogue as the last refresh() loaded it, before any shelf aliasing. Relinks match against it. */
     private var catalogueBooks: List<Book> = emptyList()
+    /** Last CarrelCast base URL already attempted via silent Store-entry catalog prefetch. */
+    private var silentCarrelCastCatalogTriedUrl: String? = null
     private var relinkJob: Job? = null
     private var relinkAgain = false
     /** Reader filenames being fetched from Calibre onto the shelf. */
@@ -2944,7 +2950,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                     }
                 }
             }
-            _state.value = _state.value.copy(rows = rows, loading = false)
+            _state.value = _state.value.copy(rows = rows, cwaCatalogBooks = fetched, loading = false)
             lastCatalogueAt = System.currentTimeMillis()
             // Did Calibre change a book this phone already holds?
             //
@@ -2984,8 +2990,19 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     fun setTab(tab: AppTab) {
         _state.update { s -> s.copy(tab = tab) }
-        if (tab == AppTab.STORE && _state.value.activeStoreCarrelCastSource != null && _state.value.remote.catalogBooks.isEmpty()) {
-            loadCarrelCastCatalog(sync = false)
+        if (tab == AppTab.STORE) {
+            val s = _state.value
+            if (s.activeStoreCarrelCastSource != null && s.remote.catalogBooks.isEmpty()) {
+                loadCarrelCastCatalog(sync = false)
+            } else if (
+                s.effectiveRemoteReaderConfigured &&
+                s.remote.catalogBooks.isEmpty() &&
+                !s.remote.catalogLoading &&
+                silentCarrelCastCatalogTriedUrl != s.effectiveRemoteReaderUrl
+            ) {
+                silentCarrelCastCatalogTriedUrl = s.effectiveRemoteReaderUrl
+                refreshCarrelCastCatalog(silent = true)
+            }
         }
     }
 
@@ -7355,6 +7372,9 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         } else {
             curCfg
         }
+        if (removed?.type == BookSourceType.CARRELCAST) {
+            silentCarrelCastCatalogTriedUrl = null
+        }
         _state.update { s ->
             val nextActive = if (s.activeStoreSourceId == sourceId) {
                 if (s.config.serverConfigured || updated.isEmpty()) "cwa" else updated.first().id
@@ -7372,6 +7392,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                     catalogError = if (s.remote.activeCarrelCastSourceId == sourceId) null else s.remote.catalogError,
                 ),
                 externalBooks = if (s.activeStoreSourceId == sourceId) emptyList() else s.externalBooks,
+                externalSourceBooksCache = s.externalSourceBooksCache - sourceId,
                 externalNav = if (s.activeStoreSourceId == sourceId) emptyList() else s.externalNav,
                 externalNavStack = if (s.activeStoreSourceId == sourceId) emptyList() else s.externalNavStack,
                 message = "Removed book source",
@@ -7395,6 +7416,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         } ?: return
         val changed = _state.value.remote.activeCarrelCastSourceId != target.id
         if (changed) {
+            silentCarrelCastCatalogTriedUrl = null
             _state.update { s ->
                 s.copy(
                     remote = s.remote.copy(
@@ -7487,8 +7509,10 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                     _state.update { s ->
                         val nextStack = if (pushBreadcrumb && navUrl != null) s.externalNavStack + navUrl
                         else if (navUrl == null) listOf(src.url) else s.externalNavStack
+                        val mergedCache = mergeExternalBookCache(s.externalSourceBooksCache[src.id], page.books)
                         s.copy(
                             externalBooks = page.books,
+                            externalSourceBooksCache = s.externalSourceBooksCache + (src.id to mergedCache),
                             externalNav = page.navigation,
                             externalNavStack = nextStack,
                             externalFeedTitle = page.title.ifBlank { src.name },
@@ -7512,6 +7536,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                     _state.update {
                         it.copy(
                             externalBooks = res.books,
+                            externalSourceBooksCache = it.externalSourceBooksCache + (src.id to res.books),
                             externalNav = emptyList(),
                             externalNavStack = emptyList(),
                             externalFeedTitle = src.name,
@@ -7562,6 +7587,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                     _state.update {
                         it.copy(
                             externalBooks = sync.books,
+                            externalSourceBooksCache = it.externalSourceBooksCache + (src.id to sync.books),
                             externalNav = emptyList(),
                             externalNavStack = emptyList(),
                             externalFeedTitle = src.name,
@@ -7587,6 +7613,15 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    private fun mergeExternalBookCache(existing: List<Book>?, incoming: List<Book>): List<Book> {
+        if (existing.isNullOrEmpty()) return incoming.take(2000)
+        if (incoming.isEmpty()) return existing
+        val merged = LinkedHashMap<String, Book>(existing.size + incoming.size)
+        for (b in existing) merged[b.id] = b
+        for (b in incoming) merged[b.id] = b
+        return merged.values.take(2000)
+    }
+
     fun navigateExternalBack() {
         val stack = _state.value.externalNavStack
         if (stack.size <= 1) return
@@ -7609,8 +7644,10 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 try {
                     val page = opdsClientFor(src).search(tmpl, q)
                     _state.update {
+                        val mergedCache = mergeExternalBookCache(it.externalSourceBooksCache[src.id], page.books)
                         it.copy(
                             externalBooks = page.books,
+                            externalSourceBooksCache = it.externalSourceBooksCache + (src.id to mergedCache),
                             externalNav = page.navigation,
                             externalFeedTitle = "Search: $q",
                             externalNextUrl = page.nextUrl,
@@ -8965,28 +9002,32 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         flushRemoteReaderQueue()
     }
 
-    fun loadCarrelCastCatalog(sync: Boolean = false) = viewModelScope.launch {
+    fun loadCarrelCastCatalog(sync: Boolean = false, silent: Boolean = false) = viewModelScope.launch {
         val client = remoteClientOrNull()
         if (client == null) {
-            _state.update { s ->
-                s.copy(
-                    remote = s.remote.copy(
-                        catalogLoading = false,
-                        catalogSyncing = false,
-                        catalogError = "Configure a CarrelCast server in Book sources first",
+            if (!silent) {
+                _state.update { s ->
+                    s.copy(
+                        remote = s.remote.copy(
+                            catalogLoading = false,
+                            catalogSyncing = false,
+                            catalogError = "Configure a CarrelCast server in Book sources first",
+                        )
                     )
-                )
+                }
             }
             return@launch
         }
-        _state.update { s ->
-            s.copy(
-                remote = s.remote.copy(
-                    catalogLoading = true,
-                    catalogSyncing = sync,
-                    catalogError = null,
+        if (!silent) {
+            _state.update { s ->
+                s.copy(
+                    remote = s.remote.copy(
+                        catalogLoading = true,
+                        catalogSyncing = sync,
+                        catalogError = null,
+                    )
                 )
-            )
+            }
         }
         val res = runCatching {
             if (sync) client.syncCatalog() else client.getCatalog()
@@ -9000,9 +9041,9 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                             catalogBooks = catalog.books,
                             catalogLastSyncedAt = catalog.lastSyncedAt ?: s.remote.catalogLastSyncedAt,
                             catalogCurrentSite = catalog.currentSite ?: s.remote.catalogCurrentSite,
-                            catalogLoading = false,
-                            catalogSyncing = false,
-                            catalogError = null,
+                            catalogLoading = if (silent) s.remote.catalogLoading else false,
+                            catalogSyncing = if (silent) s.remote.catalogSyncing else false,
+                            catalogError = if (silent) s.remote.catalogError else null,
                         ),
                         message = if (sync) {
                             if (catalog.books.isNotEmpty()) {
@@ -9017,21 +9058,87 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 }
             },
             onFailure = { e ->
-                _state.update { s ->
-                    s.copy(
-                        remote = s.remote.copy(
-                            catalogLoading = false,
-                            catalogSyncing = false,
-                            catalogError = e.message ?: "Failed to load CarrelCast catalog",
-                        ),
-                        message = if (sync) "Catalog sync failed: ${e.message}" else s.message,
-                    )
+                if (!silent) {
+                    _state.update { s ->
+                        s.copy(
+                            remote = s.remote.copy(
+                                catalogLoading = false,
+                                catalogSyncing = false,
+                                catalogError = e.message ?: "Failed to load CarrelCast catalog",
+                            ),
+                            message = if (sync) "Catalog sync failed: ${e.message}" else s.message,
+                        )
+                    }
                 }
             },
         )
     }
 
+    fun refreshCarrelCastCatalog(silent: Boolean = false) = loadCarrelCastCatalog(sync = false, silent = silent)
+
     fun syncCarrelCastCatalog() = loadCarrelCastCatalog(sync = true)
+
+    /**
+     * Opens a CarrelCast catalog book in the live reader modal: selects the active
+     * CarrelCast source, resizes the remote viewport to the paired reader's native
+     * `screen_width × screen_height` when needed, navigates to [book.openUrl], and
+     * starts the live WebSocket stream.
+     */
+    fun openCarrelCastBook(book: CarrelCastCatalogBook) {
+        val activeStoreCc = _state.value.activeStoreCarrelCastSource
+        if (activeStoreCc != null &&
+            activeStoreCc.id != UiState.LEGACY_CARRELCAST_SOURCE_ID &&
+            _state.value.remote.activeCarrelCastSourceId != activeStoreCc.id
+        ) {
+            selectCarrelCastSource(activeStoreCc.id, reloadCatalog = false)
+        }
+        startRemoteStream()
+        viewModelScope.launch {
+            val client = remoteClientOrNull() ?: return@launch
+            val st = runCatching { client.status() }.getOrNull()
+            if (st != null) {
+                _state.update { s ->
+                    s.copy(
+                        remote = s.remote.copy(
+                            adbConnected = st.adbConnected,
+                            browserReady = st.browserReady,
+                            backend = st.backend,
+                            currentUrl = st.currentUrl,
+                            pageTitle = st.pageTitle,
+                            serverMode = st.mode,
+                            display = st.display,
+                        )
+                    )
+                }
+            }
+            val profile = RemoteDisplayProfile.forPairedReader(_state.value.readerHardware)
+            val curDisp = st?.display ?: _state.value.remote.display
+            if (curDisp.width != profile.width || curDisp.height != profile.height) {
+                runCatching { client.setDisplayProfile(profile.width, profile.height, profile.dpi) }
+                    .onSuccess { disp ->
+                        _state.update { s -> s.copy(remote = s.remote.copy(display = disp)) }
+                    }
+            }
+            val targetUrl = book.openUrl?.trim()?.takeIf { it.isNotEmpty() }
+            if (targetUrl != null) {
+                _state.update { s -> s.copy(remote = s.remote.copy(currentUrl = targetUrl)) }
+                runCatching { client.sendInput(RemoteInput.Navigate(targetUrl)) }
+                    .onFailure { e ->
+                        _state.update { s -> s.copy(message = "Open book failed: ${e.message}") }
+                    }
+                if (_state.value.remote.streamState == RemoteStreamState.HTTP_FALLBACK) {
+                    delay(400L)
+                    runCatching { client.fetchFrameBitmap(_state.value.remote.preview1Bit) }
+                        .getOrNull()
+                        ?.let { _remoteFrame.value = it }
+                }
+                delay(900L)
+                refreshRemoteStatus(silent = true)
+            }
+        }
+    }
+
+    fun prepareCarrelCastCatalogBook(book: CarrelCastCatalogBook) = prepareCarrelCastBook(book)
 
     fun prepareCarrelCastBook(book: CarrelCastCatalogBook) = viewModelScope.launch {
         val client = remoteClientOrNull()
@@ -9063,6 +9170,12 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         }
         res.fold(
             onSuccess = { job ->
+                if (_state.value.remote.streamState == RemoteStreamState.LIVE ||
+                    _state.value.remote.streamState == RemoteStreamState.CONNECTING ||
+                    _state.value.remote.streamState == RemoteStreamState.HTTP_FALLBACK
+                ) {
+                    stopRemoteStream(pausedForCapture = true)
+                }
                 remotePageCache.registerStartedJob(job)
                 _state.update { s ->
                     val updatedBooks = s.remote.catalogBooks.map { entry ->

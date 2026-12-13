@@ -72,6 +72,7 @@ import dev.bluecarrel.app.data.ResumePrompt
 import dev.bluecarrel.app.data.SyncSummary
 import dev.bluecarrel.app.data.Config
 import dev.bluecarrel.app.data.CoverCache
+import dev.bluecarrel.app.data.CrossSourceBookIndex
 import dev.bluecarrel.app.data.LinkStage
 import dev.bluecarrel.app.data.PairingState
 import dev.bluecarrel.app.data.DEFAULT_UPDATES_PAGE
@@ -406,11 +407,55 @@ fun AppScaffold(vm: MainViewModel) {
                     }
                 }
 
+            val carrelCastSource = state.activeStoreCarrelCastSource ?: state.activeCarrelCastSource
+            val carrelCastSourceId = carrelCastSource?.id ?: UiState.LEGACY_CARRELCAST_SOURCE_ID
+            val carrelCastSourceLabel = carrelCastSource?.name?.ifBlank {
+                CrossSourceBookIndex.DEFAULT_CARRELCAST_LABEL
+            } ?: CrossSourceBookIndex.DEFAULT_CARRELCAST_LABEL
+            val crossSourceIndex = remember(
+                effectiveTab,
+                state.config.serverConfigured,
+                state.cwaCatalogBooks,
+                state.rows,
+                state.library,
+                state.externalSourceBooksCache,
+                state.remote.catalogBooks,
+                state.bookSources,
+                carrelCastSourceId,
+                carrelCastSourceLabel,
+            ) {
+                if (effectiveTab != AppTab.STORE) {
+                    CrossSourceBookIndex.EMPTY
+                } else {
+                    val cwaBooks = if (state.config.serverConfigured) {
+                        buildList {
+                            addAll(state.cwaCatalogBooks)
+                            addAll(state.rows.map { it.book })
+                            for (row in state.library) {
+                                if (!row.book.isNonCwaSource) add(row.book)
+                            }
+                        }
+                    } else {
+                        emptyList()
+                    }
+                    CrossSourceBookIndex.fromStoreState(
+                        cwaConfigured = state.config.serverConfigured,
+                        cwaBooks = cwaBooks,
+                        externalSourceBooksCache = state.externalSourceBooksCache,
+                        bookSources = state.bookSources,
+                        carrelCastBooks = state.remote.catalogBooks,
+                        carrelCastSourceId = carrelCastSourceId,
+                        carrelCastSourceLabel = carrelCastSourceLabel,
+                    )
+                }
+            }
+
             if (effectiveTab == AppTab.STORE && state.activeStoreCarrelCastSource != null) {
                 val activeCc = state.activeStoreCarrelCastSource!!
                 CarrelCastStorePane(
                     vm = vm,
                     state = state,
+                    otherSourcesFor = { book -> crossSourceIndex.otherSourcesFor(activeCc.id, book) },
                     onOpenCarrelCastAdmin = {
                         vm.selectCarrelCastSource(activeCc.id)
                         showCarrelCastAdmin = true
@@ -430,6 +475,9 @@ fun AppScaffold(vm: MainViewModel) {
                 ExternalStorePane(
                     state = state,
                     cachedFilenames = cachedNames,
+                    otherSourcesFor = { book ->
+                        crossSourceIndex.otherSourcesFor(state.activeStoreSourceId, book)
+                    },
                     onSearch = { vm.searchExternalSource(it) },
                     onNavigate = { href -> vm.browseExternalSource(href, pushBreadcrumb = true) },
                     onNavigateBack = { vm.navigateExternalBack() },
@@ -473,6 +521,11 @@ fun AppScaffold(vm: MainViewModel) {
                             onShelf = effectiveTab == AppTab.STORE && row.cached,
                             onReader = effectiveTab == AppTab.STORE && !row.cached &&
                                 row.book.filename in state.readerBookNames,
+                            alsoInSources = if (effectiveTab == AppTab.STORE) {
+                                crossSourceIndex.otherSourcesFor(CrossSourceBookIndex.CWA_SOURCE_ID, row.book)
+                            } else {
+                                emptyList()
+                            },
                             busy = row.book.id in state.busyBookIds,
                             removing = row.book.id in state.removingBookIds,
                             awaitingReader = row.book.id in state.pendingTransferIds,
@@ -1798,6 +1851,8 @@ private fun BookItem(
     readingNow: Boolean = false,
     /** Store only: not saved on this phone, but the reader holds it. */
     onReader: Boolean = false,
+    /** Store only: labels of OTHER configured Store sources that also contain this book. */
+    alsoInSources: List<String> = emptyList(),
     covers: CoverCache,
     creds: Pair<String, String>,
     onOpenDetail: () -> Unit,
@@ -1873,7 +1928,10 @@ private fun BookItem(
                         else MaterialTheme.colorScheme.primary,
                     )
                 }
-                Row(verticalAlignment = Alignment.CenterVertically) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
                     if (readingNow) {
                         Text(
                             "Reading now · ",
@@ -1890,6 +1948,12 @@ private fun BookItem(
                             "${p.percentLabel} · $when_",
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.primary,
+                        )
+                    }
+                    if (alsoInSources.isNotEmpty()) {
+                        CrossSourceBadge(
+                            sources = alsoInSources,
+                            modifier = Modifier.padding(top = 2.dp),
                         )
                     }
                     // No "offline" or "sent" labels: being IN the Library already

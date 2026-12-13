@@ -10,6 +10,7 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -17,11 +18,38 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import dev.bluecarrel.app.PendingLcpUnlock
 import dev.bluecarrel.app.PendingOpdsAuthPrompt
 import dev.bluecarrel.app.UiState
 import dev.bluecarrel.app.data.*
+
+/**
+ * Compact pill denoting that a Store book is already present in one or more
+ * other configured Store sources (e.g. `"In Calibre"`, `"In Calibre, Kobo +1"`).
+ */
+@Composable
+internal fun CrossSourceBadge(
+    sources: List<String>,
+    modifier: Modifier = Modifier,
+) {
+    val label = CrossSourceBookIndex.formatOtherSourcesLabel(sources) ?: return
+    Surface(
+        shape = RoundedCornerShape(4.dp),
+        color = MaterialTheme.colorScheme.secondaryContainer,
+        modifier = modifier,
+    ) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSecondaryContainer,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp),
+        )
+    }
+}
 
 /**
  * Horizontal source switcher bar shown at the top of the Store tab whenever
@@ -72,6 +100,7 @@ fun StoreSourceBar(
 fun ExternalStorePane(
     state: UiState,
     cachedFilenames: Set<String>,
+    otherSourcesFor: (Book) -> List<String> = { emptyList() },
     onSearch: (String) -> Unit,
     onNavigate: (String) -> Unit,
     onNavigateBack: () -> Unit,
@@ -201,6 +230,7 @@ fun ExternalStorePane(
                     val inLibrary = book.filename in cachedFilenames
                     val unsupportedDrm = book.drmLabel.startsWith("Kobo DRM") || book.drmLabel.startsWith("Adobe DRM")
                     val isBuyOnly = book.downloadUrl == null && !book.buyUrl.isNullOrBlank()
+                    val alsoInSources = otherSourcesFor(book)
                     ListItem(
                         headlineContent = { Text(book.title, fontWeight = FontWeight.Medium) },
                         supportingContent = {
@@ -219,6 +249,12 @@ fun ExternalStorePane(
                                         style = MaterialTheme.typography.labelSmall,
                                         color = if (unsupportedDrm) MaterialTheme.colorScheme.error
                                         else MaterialTheme.colorScheme.primary,
+                                    )
+                                }
+                                if (alsoInSources.isNotEmpty()) {
+                                    CrossSourceBadge(
+                                        sources = alsoInSources,
+                                        modifier = Modifier.padding(top = 2.dp),
                                     )
                                 }
                             }
