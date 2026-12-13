@@ -72,6 +72,8 @@ data class RemoteCachedJobState(
     val hasBceBook: Boolean = false,
     val bceSentToReader: Boolean = false,
     val bceSizeBytes: Long = 0L,
+    val encrypted: Boolean = false,
+    val bceReadyOnServer: Boolean = false,
     val error: String? = null,
     val updatedAtMs: Long = System.currentTimeMillis(),
     val onServer: Boolean = true,
@@ -81,11 +83,17 @@ data class RemoteCachedJobState(
         get() = (phoneCachedPages - readerSentPages).coerceAtLeast(0)
 
     val needsPhonePull: Boolean
-        get() = onServer && (!complete || (!hasBceBook && phoneCachedPages < serverPages))
+        get() = onServer && when {
+            hasBceBook -> !complete || phoneCachedPages < serverPages
+            encrypted || bceReadyOnServer -> true
+            else -> !complete || phoneCachedPages < serverPages
+        }
 
     val isServerActive: Boolean
         get() = !complete && (serverStatus.equals("capturing", ignoreCase = true) ||
             serverStatus.equals("running", ignoreCase = true) ||
+            serverStatus.equals("preparing", ignoreCase = true) ||
+            serverStatus.equals("queued", ignoreCase = true) ||
             serverStatus.equals("paused", ignoreCase = true))
 
     /** Human-readable reader sync line shown in cards and progress views. */
@@ -99,13 +107,16 @@ data class RemoteCachedJobState(
             val kb = (bceSizeBytes / 1024L).coerceAtLeast(1L)
             return when {
                 bceSentToReader -> "Encrypted .bce sent to reader ($kb KB)"
-                readerConnected && supportsBceBook -> "Encrypted .bce ready ($kb KB) — sending to reader…"
-                readerConnected -> "Encrypted .bce cached ($kb KB) — update X4 Pro firmware for bce_v1"
-                else -> "Encrypted .bce cached on phone ($kb KB) — sends when X4 Pro connects"
+                readerConnected && supportsBceBook -> "Encrypted .bce ready ($kb KB) — tap Send to Reader"
+                readerConnected -> "Encrypted .bce cached ($kb KB) — update reader firmware for bce_v1"
+                else -> "Encrypted .bce cached on phone ($kb KB) — sends when reader connects"
             }
         }
+        if (encrypted && complete) {
+            return "Captured on CarrelCast ($serverPages pages) — tap Download to fetch .bce"
+        }
         return when {
-            phoneCachedPages <= 0 -> "Waiting for first page…"
+            phoneCachedPages <= 0 -> "Waiting for pages…"
             readerSentPages >= phoneCachedPages && complete -> "Sent all $readerSentPages pages to reader"
             supportsPagePack && readerConnected -> "Sent $readerSentPages / $phoneCachedPages pages to reader"
             else -> "Cached on phone ($phoneCachedPages pages) — ready for reader sync"
@@ -176,6 +187,7 @@ class RemotePageCache(private val rootDir: File) {
         for (sj in serverJobs) {
             seenOnServer.add(sj.jobId)
             val existing = jobsMap[sj.jobId]
+            val localBce = bceFile(sj.jobId).takeIf { it.isFile && it.length() > 0L }
             val merged = if (existing != null) {
                 existing.copy(
                     title = sj.title.ifBlank { existing.title },
@@ -185,6 +197,10 @@ class RemotePageCache(private val rootDir: File) {
                     serverPages = maxOf(sj.pagesCaptured, existing.serverPages),
                     complete = sj.complete,
                     paused = sj.status.equals("paused", ignoreCase = true),
+                    hasBceBook = existing.hasBceBook || localBce != null,
+                    bceSizeBytes = localBce?.length() ?: existing.bceSizeBytes,
+                    encrypted = existing.encrypted || sj.encrypted,
+                    bceReadyOnServer = existing.bceReadyOnServer || sj.bceReady,
                     error = sj.error,
                     onServer = true,
                     updatedAtMs = System.currentTimeMillis(),
@@ -197,12 +213,16 @@ class RemotePageCache(private val rootDir: File) {
                     width = sj.width,
                     height = sj.height,
                     serverPages = sj.pagesCaptured,
-                    phoneCachedPages = countCachedPages(sj.jobId),
+                    phoneCachedPages = if (localBce != null) sj.pagesCaptured else countCachedPages(sj.jobId),
                     readerSentPages = sentIndicesByJob[sj.jobId]?.size ?: 0,
                     complete = sj.complete,
                     pulling = pullJobs[sj.jobId]?.isActive == true,
                     paused = sj.status.equals("paused", ignoreCase = true),
                     hasThumbnail = thumbnailFile(sj.jobId) != null,
+                    hasBceBook = localBce != null,
+                    bceSizeBytes = localBce?.length() ?: 0L,
+                    encrypted = sj.encrypted,
+                    bceReadyOnServer = sj.bceReady,
                     error = sj.error,
                     onServer = true,
                 )
@@ -221,6 +241,7 @@ class RemotePageCache(private val rootDir: File) {
     /** Records a newly started capture job immediately on disk and in state. */
     suspend fun registerStartedJob(job: RemoteCaptureJob): RemoteCachedJobState {
         val state = stateLock.withLock {
+            val localBce = bceFile(job.jobId).takeIf { it.isFile && it.length() > 0L }
             val current = RemoteCachedJobState(
                 jobId = job.jobId,
                 title = job.title,
@@ -228,12 +249,16 @@ class RemotePageCache(private val rootDir: File) {
                 width = job.width,
                 height = job.height,
                 serverPages = job.pagesCaptured,
-                phoneCachedPages = countCachedPages(job.jobId),
+                phoneCachedPages = if (localBce != null) job.pagesCaptured else countCachedPages(job.jobId),
                 readerSentPages = sentIndicesByJob[job.jobId]?.size ?: 0,
                 complete = job.complete,
                 pulling = false,
                 paused = job.status.equals("paused", ignoreCase = true),
                 hasThumbnail = thumbnailFile(job.jobId) != null,
+                hasBceBook = localBce != null,
+                bceSizeBytes = localBce?.length() ?: 0L,
+                encrypted = job.encrypted,
+                bceReadyOnServer = job.bceReady,
                 error = job.error,
                 onServer = true,
             )
@@ -248,9 +273,12 @@ class RemotePageCache(private val rootDir: File) {
 
     /**
      * Launches (or returns existing) background pull loop for [jobId].
-     * Continuously polls `getManifest(jobId)` and downloads new `1bit_zlib` pages + page 0
-     * PNG thumbnail to local storage until `manifest.complete == true` and all pages are cached,
-     * or until paused/stopped/cancelled.
+     * Continuously polls `getManifest(jobId)`.
+     * - For BCE1-encrypted jobs (`manifest.encrypted == true`), skips plaintext `/pages/{i}`
+     *   endpoints completely (which intentionally return HTTP 409) and downloads the opaque
+     *   `book.bce` container once ready.
+     * - For unencrypted jobs, downloads missing `1bit_zlib` pages + page 0 PNG thumbnail safely.
+     * Never throws uncaught I/O errors out of the background coroutine.
      */
     fun startPull(
         scope: CoroutineScope,
@@ -261,7 +289,19 @@ class RemotePageCache(private val rootDir: File) {
     ): Job {
         pullJobs[jobId]?.takeIf { it.isActive }?.let { return it }
         val launched = scope.launch(Dispatchers.IO) {
-            updateJob(jobId) { it.copy(pulling = true, paused = false, error = null) }
+            upsertJob(
+                jobId = jobId,
+                create = {
+                    RemoteCachedJobState(
+                        jobId = jobId,
+                        title = jobId,
+                        serverStatus = "capturing",
+                        pulling = true,
+                        onServer = true,
+                    )
+                },
+                transform = { it.copy(pulling = true, paused = false, error = null) },
+            )
             var consecutiveErrors = 0
             try {
                 while (isActive) {
@@ -282,44 +322,89 @@ class RemotePageCache(private val rootDir: File) {
                         continue
                     }
 
-                    saveManifestJson(manifest)
+                    runCatching { saveManifestJson(manifest) }
 
                     var pulledAny = false
-                    // Pull page 0 PNG thumbnail once page 0 exists.
-                    if (manifest.pages.any { it.index == 0 } && thumbnailFile(jobId) == null) {
-                        runCatching {
-                            val png = source.downloadPage(jobId, 0, RemoteReaderProtocol.FORMAT_PNG)
-                            if (png.isNotEmpty()) saveThumbnail(jobId, png)
-                        }
-                    }
+                    var plaintextBlocked = manifest.encrypted
 
-                    // Pull every missing page in order.
-                    for (page in manifest.pages) {
-                        if (!isActive) break
-                        val target = pageFile(jobId, page.index)
-                        if (target.isFile && target.length() > 0L) continue
-                        val payload = source.downloadPage(jobId, page.index, RemoteReaderProtocol.FORMAT_1BIT_ZLIB)
-                        if (payload.isEmpty()) continue
-                        writeAtomic(target, payload)
-                        pulledAny = true
-                        val count = countCachedPages(jobId)
-                        val updated = updateJob(jobId) { cur ->
-                            cur.copy(
-                                title = manifest.title.ifBlank { cur.title },
-                                serverStatus = manifest.status,
-                                width = manifest.width,
-                                height = manifest.height,
-                                serverPages = maxOf(manifest.pagesCaptured, manifest.pages.size),
-                                phoneCachedPages = count,
-                                complete = manifest.complete,
-                                paused = manifest.status.equals("paused", ignoreCase = true),
-                                hasThumbnail = thumbnailFile(jobId) != null,
-                                error = manifest.error,
-                                onServer = true,
-                                updatedAtMs = System.currentTimeMillis(),
-                            )
+                    if (!plaintextBlocked) {
+                        // Pull page 0 PNG thumbnail once page 0 exists (unencrypted jobs only).
+                        if (manifest.pages.any { it.index == 0 } && thumbnailFile(jobId) == null) {
+                            runCatching {
+                                val png = source.downloadPage(jobId, 0, RemoteReaderProtocol.FORMAT_PNG)
+                                if (png.isNotEmpty()) saveThumbnail(jobId, png)
+                            }
                         }
-                        if (updated != null) persistState(updated, sentIndicesOf(jobId))
+
+                        // Pull every missing page in order (unencrypted jobs only).
+                        for (page in manifest.pages) {
+                            if (!isActive) break
+                            val target = pageFile(jobId, page.index)
+                            if (target.isFile && target.length() > 0L) continue
+                            val payload = try {
+                                source.downloadPage(jobId, page.index, RemoteReaderProtocol.FORMAT_1BIT_ZLIB)
+                            } catch (ce: CancellationException) {
+                                throw ce
+                            } catch (e: Exception) {
+                                // HTTP 409 indicates an encrypted job without plaintext pages; fall through to book.bce.
+                                if (e.message?.contains("409") == true) {
+                                    plaintextBlocked = true
+                                } else {
+                                    updateJob(jobId) {
+                                        it.copy(
+                                            error = e.message ?: "Failed to download page ${page.index}",
+                                            updatedAtMs = System.currentTimeMillis(),
+                                        )
+                                    }
+                                }
+                                break
+                            }
+                            if (payload.isEmpty()) continue
+                            writeAtomic(target, payload)
+                            pulledAny = true
+                            val count = countCachedPages(jobId)
+                            val updated = upsertJob(
+                                jobId = jobId,
+                                create = {
+                                    RemoteCachedJobState(
+                                        jobId = jobId,
+                                        title = manifest.title.ifBlank { jobId },
+                                        serverStatus = manifest.status,
+                                        width = manifest.width,
+                                        height = manifest.height,
+                                        serverPages = maxOf(manifest.pagesCaptured, manifest.pages.size),
+                                        phoneCachedPages = count,
+                                        complete = manifest.complete,
+                                        pulling = true,
+                                        paused = manifest.status.equals("paused", ignoreCase = true),
+                                        hasThumbnail = thumbnailFile(jobId) != null,
+                                        encrypted = manifest.encrypted || plaintextBlocked,
+                                        bceReadyOnServer = manifest.bceReady,
+                                        error = manifest.error,
+                                        onServer = true,
+                                    )
+                                },
+                                transform = { cur ->
+                                    cur.copy(
+                                        title = manifest.title.ifBlank { cur.title },
+                                        serverStatus = manifest.status,
+                                        width = manifest.width,
+                                        height = manifest.height,
+                                        serverPages = maxOf(manifest.pagesCaptured, manifest.pages.size),
+                                        phoneCachedPages = count,
+                                        complete = manifest.complete,
+                                        paused = manifest.status.equals("paused", ignoreCase = true),
+                                        hasThumbnail = thumbnailFile(jobId) != null,
+                                        encrypted = cur.encrypted || manifest.encrypted || plaintextBlocked,
+                                        bceReadyOnServer = cur.bceReadyOnServer || manifest.bceReady,
+                                        error = manifest.error,
+                                        onServer = true,
+                                        updatedAtMs = System.currentTimeMillis(),
+                                    )
+                                },
+                            )
+                            persistState(updated, sentIndicesOf(jobId))
+                        }
                     }
 
                     val cachedCount = countCachedPages(jobId)
@@ -328,54 +413,109 @@ class RemotePageCache(private val rootDir: File) {
                         manifest.status.equals("error", ignoreCase = true) ||
                         manifest.status.equals("failed", ignoreCase = true)
                     val isPaused = manifest.status.equals("paused", ignoreCase = true)
+                    val isEncryptedJob = manifest.encrypted || plaintextBlocked
 
                     // Pull encrypted BCE1 book container once the server capture finishes (or stops with pages).
                     val existingBce = bceFile(jobId).takeIf { it.isFile && it.length() > 0L }
-                    if (existingBce == null && (manifest.complete || (isStoppedOrError && manifest.pagesCaptured > 0))) {
-                        val bceBytes = runCatching { source.downloadBceBook(jobId) }.getOrNull()
+                    val prevJobState = stateLock.withLock { jobsMap[jobId] }
+                    val shouldPullBce = (manifest.complete || (isStoppedOrError && manifest.pagesCaptured > 0)) &&
+                        (existingBce == null || (prevJobState != null && manifest.pagesCaptured > prevJobState.phoneCachedPages))
+                    var bceError: String? = null
+                    if (shouldPullBce) {
+                        val bceBytes = try {
+                            source.downloadBceBook(jobId)
+                        } catch (ce: CancellationException) {
+                            throw ce
+                        } catch (e: Exception) {
+                            bceError = e.message ?: "Failed to download encrypted .bce book"
+                            null
+                        }
                         if (bceBytes != null && bceBytes.size >= BceEncryptor.FIXED_HEADER_BYTES && hasBceMagic(bceBytes)) {
                             writeAtomic(bceFile(jobId), bceBytes)
                             pulledAny = true
                         }
                     }
                     val currentBce = bceFile(jobId).takeIf { it.isFile && it.length() > 0L }
+                    val finalPages = maxOf(cachedCount, if (currentBce != null) manifest.pagesCaptured else 0)
 
-                    val updated = updateJob(jobId) { cur ->
-                        cur.copy(
-                            title = manifest.title.ifBlank { cur.title },
-                            serverStatus = manifest.status,
-                            width = manifest.width,
-                            height = manifest.height,
-                            serverPages = maxOf(manifest.pagesCaptured, manifest.pages.size),
-                            phoneCachedPages = maxOf(cachedCount, if (currentBce != null) manifest.pagesCaptured else 0),
-                            complete = manifest.complete,
-                            paused = isPaused,
-                            hasThumbnail = thumbnailFile(jobId) != null,
-                            hasBceBook = currentBce != null,
-                            bceSizeBytes = currentBce?.length() ?: cur.bceSizeBytes,
-                            error = manifest.error,
-                            onServer = true,
-                            updatedAtMs = System.currentTimeMillis(),
-                        )
-                    }
-                    if (updated != null) persistState(updated, sentIndicesOf(jobId))
+                    val updated = upsertJob(
+                        jobId = jobId,
+                        create = {
+                            RemoteCachedJobState(
+                                jobId = jobId,
+                                title = manifest.title.ifBlank { jobId },
+                                serverStatus = manifest.status,
+                                width = manifest.width,
+                                height = manifest.height,
+                                serverPages = maxOf(manifest.pagesCaptured, manifest.pages.size),
+                                phoneCachedPages = finalPages,
+                                complete = manifest.complete,
+                                pulling = true,
+                                paused = isPaused,
+                                hasThumbnail = thumbnailFile(jobId) != null,
+                                hasBceBook = currentBce != null,
+                                bceSizeBytes = currentBce?.length() ?: 0L,
+                                encrypted = isEncryptedJob,
+                                bceReadyOnServer = manifest.bceReady,
+                                error = bceError ?: manifest.error,
+                                onServer = true,
+                            )
+                        },
+                        transform = { cur ->
+                            cur.copy(
+                                title = manifest.title.ifBlank { cur.title },
+                                serverStatus = manifest.status,
+                                width = manifest.width,
+                                height = manifest.height,
+                                serverPages = maxOf(manifest.pagesCaptured, manifest.pages.size),
+                                phoneCachedPages = finalPages,
+                                complete = manifest.complete,
+                                paused = isPaused,
+                                hasThumbnail = thumbnailFile(jobId) != null,
+                                hasBceBook = currentBce != null,
+                                bceSentToReader = if (pulledAny && currentBce != null) false else cur.bceSentToReader,
+                                bceSizeBytes = currentBce?.length() ?: cur.bceSizeBytes,
+                                encrypted = cur.encrypted || isEncryptedJob,
+                                bceReadyOnServer = cur.bceReadyOnServer || manifest.bceReady,
+                                error = bceError ?: manifest.error,
+                                onServer = true,
+                                updatedAtMs = System.currentTimeMillis(),
+                            )
+                        },
+                    )
+                    persistState(updated, sentIndicesOf(jobId))
 
                     if (pulledAny && onPagesPulled != null) {
                         runCatching { onPagesPulled(jobId) }
                     }
 
-                    val allCurrentPagesCached = currentBce != null || manifest.pages.all { p ->
-                        val f = pageFile(jobId, p.index)
-                        f.isFile && f.length() > 0L
+                    val allCurrentPagesCached = when {
+                        currentBce != null -> true
+                        isEncryptedJob -> false
+                        else -> manifest.pages.all { p ->
+                            val f = pageFile(jobId, p.index)
+                            f.isFile && f.length() > 0L
+                        }
                     }
-                    if ((manifest.complete || isStoppedOrError) && allCurrentPagesCached) {
-                        if (onPagesPulled != null) runCatching { onPagesPulled(jobId) }
+                    if ((manifest.complete || isStoppedOrError) && (allCurrentPagesCached || bceError != null)) {
+                        if (onPagesPulled != null && currentBce != null) {
+                            runCatching { onPagesPulled(jobId) }
+                        }
                         break
                     }
-                    if (isPaused && allCurrentPagesCached) {
+                    if (isPaused && (allCurrentPagesCached || isEncryptedJob)) {
                         break
                     }
                     delay(pollIntervalMs)
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (e: Exception) {
+                updateJob(jobId) {
+                    it.copy(
+                        error = e.message ?: "Capture sync interrupted",
+                        updatedAtMs = System.currentTimeMillis(),
+                    )
                 }
             } finally {
                 pullJobs.remove(jobId)
@@ -709,6 +849,19 @@ class RemotePageCache(private val rootDir: File) {
         next
     }
 
+    private suspend fun upsertJob(
+        jobId: String,
+        create: () -> RemoteCachedJobState,
+        transform: (RemoteCachedJobState) -> RemoteCachedJobState,
+    ): RemoteCachedJobState = stateLock.withLock {
+        val existing = jobsMap[jobId]
+        val next = if (existing != null) transform(existing) else create()
+        jobsMap[jobId] = next
+        sentIndicesByJob.putIfAbsent(jobId, mutableSetOf())
+        publishLocked()
+        next
+    }
+
     private fun publishLocked() {
         _jobs.value = jobsMap.values.sortedWith(
             compareByDescending<RemoteCachedJobState> { it.pulling || it.isServerActive }
@@ -724,6 +877,8 @@ class RemotePageCache(private val rootDir: File) {
             put("title", manifest.title)
             put("status", manifest.status)
             put("complete", manifest.complete)
+            put("encrypted", manifest.encrypted)
+            put("bceReady", manifest.bceReady)
             put("width", manifest.width)
             put("height", manifest.height)
             put("pagesCaptured", manifest.pagesCaptured)
@@ -758,6 +913,8 @@ class RemotePageCache(private val rootDir: File) {
             put("hasBceBook", state.hasBceBook)
             put("bceSentToReader", state.bceSentToReader)
             put("bceSizeBytes", state.bceSizeBytes)
+            put("encrypted", state.encrypted)
+            put("bceReadyOnServer", state.bceReadyOnServer)
             put("updatedAtMs", state.updatedAtMs)
             state.error?.let { put("error", it) }
             put("sentPageIndices", JSONArray().apply {
@@ -820,6 +977,10 @@ class RemotePageCache(private val rootDir: File) {
             hasBceBook = bce != null,
             bceSentToReader = stateObj?.optBoolean("bceSentToReader", false) ?: false,
             bceSizeBytes = bce?.length() ?: 0L,
+            encrypted = stateObj?.optBoolean("encrypted", manifest?.encrypted ?: (bce != null))
+                ?: (manifest?.encrypted ?: (bce != null)),
+            bceReadyOnServer = stateObj?.optBoolean("bceReadyOnServer", manifest?.bceReady ?: false)
+                ?: (manifest?.bceReady ?: false),
             error = stateObj?.optString("error")?.takeIf { it.isNotBlank() && it != "null" } ?: manifest?.error,
             updatedAtMs = stateObj?.optLong("updatedAtMs", dir.lastModified()) ?: dir.lastModified(),
             onServer = false,

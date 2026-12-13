@@ -858,4 +858,86 @@ class RemoteReaderTest {
         // Degenerate zero-size viewport falls back safely without throwing.
         assertEquals(X4ReaderTapAction.NEXT_PAGE, RemoteReaderProtocol.mapX4ReaderTapZone(10f, 10f, 0f, 0f))
     }
+
+    @Test
+    fun startPull_encryptedJob_skipsPlaintextPagesDownloadsBceAndDeliversToReader() = runBlocking {
+        val cache = RemotePageCache(tmp.newFolder("encrypted_pull_cache"))
+        val fakeBce = ByteArray(160).apply {
+            this[0] = 'B'.code.toByte()
+            this[1] = 'C'.code.toByte()
+            this[2] = 'E'.code.toByte()
+            this[3] = '1'.code.toByte()
+        }
+        var plaintextCalls = 0
+        var bceCalls = 0
+        val source = object : RemotePageSource {
+            override suspend fun getManifest(jobId: String): RemoteCaptureManifest {
+                // Exact manifest JSON shape emitted by CarrelCast for BCE1-encrypted jobs.
+                return RemoteReaderProtocol.parseManifest(
+                    """
+                    {
+                      "jobId": "$jobId",
+                      "title": "Encrypted Test Book",
+                      "status": "completed",
+                      "complete": true,
+                      "encrypted": true,
+                      "bceReady": true,
+                      "width": 480,
+                      "height": 800,
+                      "pagesCaptured": 2,
+                      "pages": [
+                        {"index": 0, "bytes": 5166},
+                        {"index": 1, "bytes": 4975}
+                      ]
+                    }
+                    """.trimIndent()
+                )
+            }
+
+            override suspend fun downloadPage(jobId: String, index: Int, format: String): ByteArray {
+                plaintextCalls++
+                throw java.io.IOException("Page $index download failed (HTTP 409): encrypted job")
+            }
+
+            override suspend fun downloadBceBook(jobId: String): ByteArray {
+                bceCalls++
+                return fakeBce
+            }
+        }
+
+        var deliveredName: String? = null
+        val delivery = object : ReaderPageDelivery {
+            override fun isReaderReady(): Boolean = true
+            override fun supportsPagePack(): Boolean = false
+            override fun supportsBceBook(): Boolean = true
+            override suspend fun sendPage(job: RemoteCachedJobState, pageIndex: Int, pageFile: File) =
+                ReaderPageDelivery.DeliveryResult.FirmwarePending("pagepack unsupported")
+            override suspend fun sendBceBook(job: RemoteCachedJobState, bceFile: File, remoteFilename: String): ReaderPageDelivery.DeliveryResult {
+                deliveredName = remoteFilename
+                assertTrue(bceFile.isFile && bceFile.length() == fakeBce.size.toLong())
+                return ReaderPageDelivery.DeliveryResult.Sent(0)
+            }
+        }
+
+        // Start pull directly from a catalog jobId without registerStartedJob() first.
+        val job = cache.startPull(
+            scope = this,
+            jobId = "20261213-005519-07debd",
+            source = source,
+            pollIntervalMs = 20L,
+            onPagesPulled = { cache.flushReaderQueue(delivery) },
+        )
+        job.join()
+
+        assertEquals("Encrypted jobs must never hit plaintext /pages endpoints", 0, plaintextCalls)
+        assertEquals(1, bceCalls)
+        assertNotNull("Encrypted .bce should auto-deliver to connected bce_v1 reader", deliveredName)
+        val finalJob = cache.jobs.value.firstOrNull { it.jobId == "20261213-005519-07debd" }
+        assertNotNull(finalJob)
+        assertTrue(finalJob!!.hasBceBook)
+        assertTrue(finalJob.bceSentToReader)
+        assertTrue(finalJob.encrypted)
+        assertEquals(2, finalJob.phoneCachedPages)
+        assertNull(finalJob.error)
+    }
 }

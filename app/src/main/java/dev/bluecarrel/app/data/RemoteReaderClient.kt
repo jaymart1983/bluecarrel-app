@@ -116,6 +116,8 @@ data class RemoteCaptureJob(
     val pagesCaptured: Int,
     val error: String? = null,
     val createdAt: String? = null,
+    val encrypted: Boolean = false,
+    val bceReady: Boolean = false,
 )
 
 /** A single captured page entry inside a job manifest. */
@@ -136,6 +138,8 @@ data class RemoteCaptureManifest(
     val pagesCaptured: Int,
     val pages: List<RemoteCapturePageEntry>,
     val error: String? = null,
+    val encrypted: Boolean = false,
+    val bceReady: Boolean = false,
 )
 
 /** Response from `GET /health`. */
@@ -547,9 +551,14 @@ object RemoteReaderProtocol {
         val jobId = obj.optString("jobId").trim()
         if (jobId.isEmpty()) return null
         val status = obj.optString("status", "capturing").trim().ifEmpty { "capturing" }
-        val complete = obj.optBoolean("complete", status.equals("complete", ignoreCase = true))
+        val complete = obj.optBoolean(
+            "complete",
+            status.equals("complete", ignoreCase = true) || status.equals("completed", ignoreCase = true),
+        )
         val err = optNonBlankString(obj, "error")
         val created = optNonBlankString(obj, "createdAt")
+        val encrypted = obj.optBoolean("encrypted", obj.optJSONObject("bce") != null)
+        val bceReady = obj.optBoolean("bceReady", encrypted && obj.optInt("pagesCaptured", 0) > 0)
         return RemoteCaptureJob(
             jobId = jobId,
             title = obj.optString("title").trim().ifEmpty { jobId },
@@ -560,6 +569,8 @@ object RemoteReaderProtocol {
             pagesCaptured = obj.optInt("pagesCaptured", 0).coerceAtLeast(0),
             error = err,
             createdAt = created,
+            encrypted = encrypted,
+            bceReady = bceReady,
         )
     }
 
@@ -637,7 +648,10 @@ object RemoteReaderProtocol {
         val jobId = root.optString("jobId").trim()
         require(jobId.isNotEmpty()) { "Manifest missing jobId" }
         val status = root.optString("status", "capturing").trim().ifEmpty { "capturing" }
-        val complete = root.optBoolean("complete", status.equals("complete", ignoreCase = true))
+        val complete = root.optBoolean(
+            "complete",
+            status.equals("complete", ignoreCase = true) || status.equals("completed", ignoreCase = true),
+        )
         val pagesArr = root.optJSONArray("pages") ?: JSONArray()
         val pages = buildList {
             for (i in 0 until pagesArr.length()) {
@@ -654,6 +668,9 @@ object RemoteReaderProtocol {
             }
         }.sortedBy { it.index }
         val err = root.optString("error").trim().takeIf { it.isNotEmpty() && it != "null" }
+        val encrypted = root.optBoolean("encrypted", root.optJSONObject("bce") != null)
+        val pagesCaptured = maxOf(root.optInt("pagesCaptured", 0), pages.size)
+        val bceReady = root.optBoolean("bceReady", encrypted && pagesCaptured > 0)
         return RemoteCaptureManifest(
             jobId = jobId,
             title = root.optString("title").trim().ifEmpty { jobId },
@@ -661,9 +678,11 @@ object RemoteReaderProtocol {
             complete = complete,
             width = root.optInt("width", 480).coerceAtLeast(1),
             height = root.optInt("height", 800).coerceAtLeast(1),
-            pagesCaptured = maxOf(root.optInt("pagesCaptured", 0), pages.size),
+            pagesCaptured = pagesCaptured,
             pages = pages,
             error = err,
+            encrypted = encrypted,
+            bceReady = bceReady,
         )
     }
 

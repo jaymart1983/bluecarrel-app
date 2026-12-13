@@ -1236,7 +1236,32 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         checkAppUpdateOnLaunch()
         viewModelScope.launch {
             remotePageCache.jobs.collect { cachedJobs ->
-                _state.update { s -> s.copy(remote = s.remote.copy(jobs = cachedJobs)) }
+                val byJobId = cachedJobs.associateBy { it.jobId }
+                val activeId = cachedJobs.firstOrNull { it.isServerActive || it.pulling }?.jobId
+                _state.update { s ->
+                    val syncedCatalog = if (s.remote.catalogBooks.isEmpty()) {
+                        s.remote.catalogBooks
+                    } else {
+                        s.remote.catalogBooks.map { entry ->
+                            val j = entry.jobId?.let { byJobId[it] } ?: return@map entry
+                            entry.copy(
+                                status = if (j.complete) "ready" else j.serverStatus,
+                                pagesCaptured = maxOf(entry.pagesCaptured, j.serverPages),
+                                complete = entry.complete || j.complete,
+                                encrypted = entry.encrypted || j.encrypted || j.hasBceBook,
+                            )
+                        }
+                    }
+                    s.copy(
+                        remote = s.remote.copy(
+                            jobs = cachedJobs,
+                            catalogBooks = syncedCatalog,
+                            activeCaptureJobId = activeId ?: s.remote.activeCaptureJobId?.takeIf { id ->
+                                byJobId[id]?.let { it.isServerActive || it.pulling } == true
+                            },
+                        )
+                    )
+                }
             }
         }
 
@@ -8995,7 +9020,15 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     fun sendCachedBceToReader(jobId: String) = viewModelScope.launch {
         val s = _state.value
         if (!s.connected || !s.authorized) {
-            _state.update { it.copy(message = "Connect your paired X4 Pro reader first") }
+            _state.update {
+                it.copy(message = "Connect your paired reader first — the book is cached on your phone and will send automatically once connected")
+            }
+            return@launch
+        }
+        if (!s.readerSupportsBceV1 && !ble.supportsBceV1) {
+            _state.update {
+                it.copy(message = "Update your reader firmware (More → Updates) to receive encrypted .bce books")
+            }
             return@launch
         }
         remotePageCache.markBcePendingResend(jobId)
@@ -9035,6 +9068,9 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         res.fold(
             onSuccess = { catalog ->
                 runCatching { remotePageCache.reloadFromDisk() }
+                runCatching { client.listJobs() }.getOrNull()?.let { serverJobs ->
+                    runCatching { remotePageCache.mergeServerJobs(serverJobs) }
+                }
                 _state.update { s ->
                     s.copy(
                         remote = s.remote.copy(
@@ -9279,7 +9315,21 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun pullRemoteJob(jobId: String) = viewModelScope.launch {
-        val client = remoteClientOrNull() ?: return@launch
+        val client = remoteClientOrNull()
+        if (client == null) {
+            _state.update { it.copy(message = "Configure a CarrelCast server in Book sources first") }
+            return@launch
+        }
+        val readerReady = _state.value.connected && _state.value.authorized
+        _state.update {
+            it.copy(
+                message = if (readerReady) {
+                    "Downloading encrypted book and sending to reader…"
+                } else {
+                    "Downloading encrypted book from CarrelCast…"
+                }
+            )
+        }
         remotePageCache.startPull(
             scope = viewModelScope,
             jobId = jobId,

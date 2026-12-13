@@ -1717,6 +1717,18 @@ fun CarrelCastStorePane(
             LinearProgressIndicator(Modifier.fillMaxWidth())
         }
 
+        val activeJob = remote.jobs.firstOrNull { it.isServerActive || it.pulling }
+        if (activeJob != null) {
+            CarrelCastActiveCaptureBanner(
+                job = activeJob,
+                readerConnected = state.connected && state.authorized,
+                supportsBceBook = state.readerSupportsBceV1,
+                onPause = { vm.pauseRemoteCapture(activeJob.jobId) },
+                onResume = { vm.resumeRemoteCapture(activeJob.jobId) },
+                onStop = { vm.stopRemoteCapture(activeJob.jobId) },
+            )
+        }
+
         PullToRefreshBox(
             isRefreshing = remote.catalogSyncing,
             onRefresh = { vm.syncCarrelCastCatalog() },
@@ -1805,7 +1817,6 @@ fun CarrelCastStorePane(
                             cachedJob = cachedJob,
                             preparing = book.id in remote.preparingBookIds,
                             readerConnected = state.connected && state.authorized,
-                            supportsBceBook = state.readerSupportsBceV1,
                             alsoInSources = otherSourcesFor(book),
                             loadCover = { url -> vm.loadCarrelCastCover(url) },
                             onOpenBook = {
@@ -1815,6 +1826,7 @@ fun CarrelCastStorePane(
                             onPrepare = { vm.prepareCarrelCastCatalogBook(book) },
                             onPullCached = { jid -> vm.pullRemoteJob(jid) },
                             onSendBce = { jid -> vm.sendCachedBceToReader(jid) },
+                            onStopCapture = { jid -> vm.stopRemoteCapture(jid) },
                         )
                         HorizontalDivider()
                     }
@@ -1833,6 +1845,111 @@ fun CarrelCastStorePane(
     }
 }
 
+@Composable
+private fun CarrelCastActiveCaptureBanner(
+    job: RemoteCachedJobState,
+    readerConnected: Boolean,
+    supportsBceBook: Boolean,
+    onPause: () -> Unit,
+    onResume: () -> Unit,
+    onStop: () -> Unit,
+) {
+    ElevatedCard(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 12.dp, vertical = 6.dp),
+        colors = CardDefaults.elevatedCardColors(
+            containerColor = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.55f),
+        ),
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Column(Modifier.weight(1f)) {
+                    Text(
+                        job.title,
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    val stageText = when {
+                        job.paused -> "Capture paused · ${job.serverPages} pages"
+                        !job.complete -> if (job.serverPages > 0) {
+                            "Capturing pages on CarrelCast (${job.serverPages} pages)…"
+                        } else {
+                            "Starting capture on CarrelCast…"
+                        }
+                        job.pulling -> "Downloading encrypted book (.bce) to phone…"
+                        else -> "Syncing ${job.serverPages} pages…"
+                    }
+                    Text(
+                        stageText,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.primary,
+                    )
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    if (!job.complete) {
+                        if (job.paused) {
+                            TextButton(
+                                onClick = onResume,
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                            ) { Text("Resume") }
+                        } else {
+                            TextButton(
+                                onClick = onPause,
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                            ) { Text("Pause") }
+                        }
+                        TextButton(
+                            onClick = onStop,
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                        ) { Text("Stop") }
+                    }
+                }
+            }
+
+            if (!job.paused) {
+                if (!job.encrypted && job.serverPages > 0 && job.phoneCachedPages > 0 && job.phoneCachedPages < job.serverPages) {
+                    LinearProgressIndicator(
+                        progress = { (job.phoneCachedPages.toFloat() / job.serverPages.toFloat()).coerceIn(0f, 1f) },
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                } else {
+                    LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                }
+            }
+
+            val deliveryHint = when {
+                !job.error.isNullOrBlank() -> job.error
+                readerConnected && supportsBceBook ->
+                    "Will transfer automatically to your connected reader when capture finishes."
+                readerConnected ->
+                    "Update reader firmware (More → Updates) for encrypted .bce transfer."
+                else ->
+                    "Will cache on your phone and transfer when your reader connects."
+            }
+            Text(
+                deliveryHint,
+                style = MaterialTheme.typography.labelSmall,
+                color = if (!job.error.isNullOrBlank()) MaterialTheme.colorScheme.error
+                else MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+    }
+}
+
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun CarrelCastCatalogBookRow(
@@ -1840,168 +1957,206 @@ private fun CarrelCastCatalogBookRow(
     cachedJob: RemoteCachedJobState?,
     preparing: Boolean,
     readerConnected: Boolean,
-    supportsBceBook: Boolean,
     alsoInSources: List<String> = emptyList(),
     loadCover: suspend (String) -> Bitmap?,
     onOpenBook: () -> Unit,
     onPrepare: () -> Unit,
     onPullCached: (String) -> Unit,
     onSendBce: (String) -> Unit,
+    onStopCapture: (String) -> Unit,
 ) {
     val cover by produceState<Bitmap?>(initialValue = null, key1 = book.coverUrl) {
         value = book.coverUrl?.takeIf { it.isNotBlank() }?.let { loadCover(it) }
     }
 
+    val effectiveJobId = cachedJob?.jobId ?: book.jobId
     val pagesCaptured = maxOf(book.pagesCaptured, cachedJob?.serverPages ?: 0)
     val isCapturing = preparing ||
-        cachedJob?.isServerActive == true ||
+        (cachedJob?.isServerActive == true && !cachedJob.paused) ||
         book.status.equals("capturing", ignoreCase = true) ||
         book.status.equals("preparing", ignoreCase = true) ||
         book.status.equals("running", ignoreCase = true) ||
         book.status.equals("queued", ignoreCase = true)
+    val isPaused = cachedJob?.paused == true && !cachedJob.complete
+    val isPulling = cachedJob?.pulling == true && !isCapturing
     val isOnReader = cachedJob?.bceSentToReader == true ||
         (cachedJob != null && cachedJob.complete && cachedJob.phoneCachedPages > 0 &&
             cachedJob.readerSentPages >= cachedJob.phoneCachedPages)
-    val isReadyOnPhone = !isOnReader && (
-        cachedJob?.hasBceBook == true ||
-            (cachedJob != null && cachedJob.complete && cachedJob.phoneCachedPages > 0) ||
-            book.complete
-        )
+    val isOnPhone = !isOnReader && cachedJob?.hasBceBook == true
+    val isCapturedOnServer = !isOnReader && !isOnPhone && effectiveJobId != null &&
+        (book.complete || cachedJob?.complete == true)
 
     val statusText = when {
-        isOnReader -> "On reader"
+        isOnReader -> if (pagesCaptured > 0) "On reader ✓ ($pagesCaptured pages)" else "On reader ✓"
         isCapturing -> if (pagesCaptured > 0) "Capturing $pagesCaptured pages…" else "Capturing…"
-        isReadyOnPhone -> "Ready on phone"
+        isPaused -> "Capture paused ($pagesCaptured pages)"
+        isPulling -> "Downloading encrypted book…"
+        isOnPhone -> {
+            val kb = ((cachedJob?.bceSizeBytes ?: 0L) / 1024L).coerceAtLeast(1L)
+            if (pagesCaptured > 0) "On phone ($pagesCaptured pages · $kb KB)" else "On phone ($kb KB)"
+        }
+        isCapturedOnServer -> if (pagesCaptured > 0) "Captured on server ($pagesCaptured pages)" else "Captured on server"
         else -> "Available"
     }
     val statusColor = when {
         isOnReader -> STATUS_GREEN
-        isCapturing -> MaterialTheme.colorScheme.primary
-        isReadyOnPhone -> MaterialTheme.colorScheme.primary
+        isCapturing || isPulling || isOnPhone -> MaterialTheme.colorScheme.primary
+        isPaused -> STATUS_AMBER
         else -> MaterialTheme.colorScheme.onSurfaceVariant
     }
 
-    Row(
+    Column(
         modifier = Modifier
             .fillMaxWidth()
             .clickable(onClick = onOpenBook)
             .padding(horizontal = 14.dp, vertical = 10.dp),
-        horizontalArrangement = Arrangement.spacedBy(12.dp),
-        verticalAlignment = Alignment.CenterVertically,
+        verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-        Box(
-            modifier = Modifier
-                .size(width = 46.dp, height = 68.dp)
-                .clip(RoundedCornerShape(6.dp))
-                .background(EINK_PAPER)
-                .border(1.dp, MaterialTheme.colorScheme.outlineVariant, RoundedCornerShape(6.dp)),
-            contentAlignment = Alignment.Center,
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+            verticalAlignment = Alignment.CenterVertically,
         ) {
-            if (cover != null) {
-                Image(
-                    bitmap = cover!!.asImageBitmap(),
-                    contentDescription = book.title,
-                    contentScale = ContentScale.Crop,
-                    modifier = Modifier.fillMaxSize(),
-                )
-            } else {
-                Text(
-                    book.title.take(2).uppercase(),
-                    style = MaterialTheme.typography.labelMedium,
-                    color = Color.DarkGray,
-                )
+            Box(
+                modifier = Modifier
+                    .size(width = 46.dp, height = 68.dp)
+                    .clip(RoundedCornerShape(6.dp))
+                    .background(EINK_PAPER)
+                    .border(1.dp, MaterialTheme.colorScheme.outlineVariant, RoundedCornerShape(6.dp)),
+                contentAlignment = Alignment.Center,
+            ) {
+                if (cover != null) {
+                    Image(
+                        bitmap = cover!!.asImageBitmap(),
+                        contentDescription = book.title,
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier.fillMaxSize(),
+                    )
+                } else {
+                    Text(
+                        book.title.take(2).uppercase(),
+                        style = MaterialTheme.typography.labelMedium,
+                        color = Color.DarkGray,
+                    )
+                }
             }
-        }
 
-        Column(
-            modifier = Modifier.weight(1f),
-            verticalArrangement = Arrangement.spacedBy(3.dp),
-        ) {
-            Text(
-                book.title,
-                style = MaterialTheme.typography.titleSmall,
-                fontWeight = FontWeight.Medium,
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis,
-            )
-            if (book.author.isNotBlank()) {
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(3.dp),
+            ) {
                 Text(
-                    book.author,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 1,
+                    book.title,
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.Medium,
+                    maxLines = 2,
                     overflow = TextOverflow.Ellipsis,
                 )
-            }
-            FlowRow(
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                verticalArrangement = Arrangement.spacedBy(4.dp),
-            ) {
-                if (book.site.isNotBlank()) {
-                    Surface(
-                        shape = RoundedCornerShape(4.dp),
-                        color = MaterialTheme.colorScheme.secondaryContainer,
-                        modifier = Modifier.align(Alignment.CenterVertically),
-                    ) {
-                        Text(
-                            book.site,
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSecondaryContainer,
-                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp),
-                            maxLines = 1,
+                if (book.author.isNotBlank()) {
+                    Text(
+                        book.author,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    if (book.site.isNotBlank()) {
+                        Surface(
+                            shape = RoundedCornerShape(4.dp),
+                            color = MaterialTheme.colorScheme.secondaryContainer,
+                            modifier = Modifier.align(Alignment.CenterVertically),
+                        ) {
+                            Text(
+                                book.site,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp),
+                                maxLines = 1,
+                            )
+                        }
+                    }
+                    if (alsoInSources.isNotEmpty()) {
+                        CrossSourceBadge(
+                            sources = alsoInSources,
+                            modifier = Modifier.align(Alignment.CenterVertically),
                         )
                     }
-                }
-                if (alsoInSources.isNotEmpty()) {
-                    CrossSourceBadge(
-                        sources = alsoInSources,
+                    Text(
+                        statusText,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = statusColor,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.align(Alignment.CenterVertically),
                     )
                 }
-                Text(
-                    statusText,
-                    style = MaterialTheme.typography.labelSmall,
-                    color = statusColor,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.align(Alignment.CenterVertically),
-                )
+                val note = cachedJob?.error?.takeIf { it.isNotBlank() }
+                    ?: cachedJob?.readerSyncNote?.takeIf { it.isNotBlank() && !isOnReader }
+                if (note != null) {
+                    Text(
+                        note,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = if (!cachedJob?.error.isNullOrBlank()) MaterialTheme.colorScheme.error
+                        else MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+
+            when {
+                isCapturing -> {
+                    if (effectiveJobId != null) {
+                        OutlinedButton(
+                            onClick = { onStopCapture(effectiveJobId) },
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                        ) {
+                            Text("Stop")
+                        }
+                    } else {
+                        CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp)
+                    }
+                }
+                isPulling -> {
+                    CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp)
+                }
+                isOnPhone || isOnReader -> {
+                    val jid = effectiveJobId
+                    if (jid != null) {
+                        FilledTonalButton(
+                            onClick = { onSendBce(jid) },
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                        ) {
+                            Text(if (isOnReader) "Resend" else "Send to Reader")
+                        }
+                    }
+                }
+                isCapturedOnServer && effectiveJobId != null -> {
+                    FilledTonalButton(
+                        onClick = { onPullCached(effectiveJobId) },
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                    ) {
+                        Text(if (readerConnected) "Send to Reader" else "Download")
+                    }
+                }
+                else -> {
+                    FilledTonalButton(
+                        onClick = onPrepare,
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                    ) {
+                        Text(if (readerConnected) "Send to Reader" else "Capture")
+                    }
+                }
             }
         }
 
-        when {
-            isCapturing -> {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
-                }
-            }
-            cachedJob?.hasBceBook == true && readerConnected && supportsBceBook -> {
-                FilledTonalButton(
-                    onClick = { onSendBce(cachedJob.jobId) },
-                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
-                ) {
-                    Text(if (isOnReader) "Resend" else "Send to Reader")
-                }
-            }
-            cachedJob != null && cachedJob.needsPhonePull && !cachedJob.pulling -> {
-                FilledTonalButton(
-                    onClick = { onPullCached(cachedJob.jobId) },
-                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
-                ) {
-                    Text("Download")
-                }
-            }
-            else -> {
-                FilledTonalButton(
-                    onClick = onPrepare,
-                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
-                ) {
-                    Text(if (readerConnected) "Send to Reader" else "Download")
-                }
-            }
+        if (isCapturing || isPulling) {
+            LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
         }
     }
 }
@@ -2059,47 +2214,46 @@ fun CarrelCastBookReaderModal(
         }
     }
 
+    val effectiveJobId = cachedJob?.jobId ?: liveBook.jobId
     val preparing = liveBook.id in remote.preparingBookIds
     val pagesCaptured = maxOf(liveBook.pagesCaptured, cachedJob?.serverPages ?: 0)
     val isCapturing = preparing ||
-        cachedJob?.isServerActive == true ||
+        (cachedJob?.isServerActive == true && !cachedJob.paused) ||
         liveBook.status.equals("capturing", ignoreCase = true) ||
         liveBook.status.equals("preparing", ignoreCase = true) ||
         liveBook.status.equals("running", ignoreCase = true) ||
         liveBook.status.equals("queued", ignoreCase = true)
-    val isPulling = cachedJob?.pulling == true
+    val isPulling = cachedJob?.pulling == true && !isCapturing
     val isOnReader = cachedJob?.bceSentToReader == true ||
         (cachedJob != null && cachedJob.complete && cachedJob.phoneCachedPages > 0 &&
             cachedJob.readerSentPages >= cachedJob.phoneCachedPages)
-    val isReadyOnPhone = !isOnReader && (
-        cachedJob?.hasBceBook == true ||
-            (cachedJob != null && cachedJob.complete && cachedJob.phoneCachedPages > 0) ||
-            liveBook.complete
-        )
+    val isOnPhone = !isOnReader && cachedJob?.hasBceBook == true
+    val isCapturedOnServer = !isOnReader && !isOnPhone && effectiveJobId != null &&
+        (liveBook.complete || cachedJob?.complete == true)
+    val isReadyOnPhone = isOnPhone || isCapturedOnServer
     val readerConnected = state.connected && state.authorized
-    val supportsBceBook = state.readerSupportsBceV1
 
     val sendToReaderLabel = when {
         isCapturing -> if (pagesCaptured > 0) "Capturing ($pagesCaptured)…" else "Capturing…"
-        cachedJob?.hasBceBook == true && readerConnected && supportsBceBook ->
-            if (isOnReader) "Resend to Reader" else "Send to Reader"
-        cachedJob != null && cachedJob.needsPhonePull && !cachedJob.pulling -> "Download"
-        else -> "Send to Reader"
+        isPulling -> "Downloading…"
+        isOnPhone || isOnReader -> if (isOnReader) "Resend to Reader" else "Send to Reader"
+        isCapturedOnServer -> if (readerConnected) "Send to Reader" else "Download"
+        else -> if (readerConnected) "Send to Reader" else "Capture"
     }
     val triggerSendToReader: () -> Unit = {
         when {
-            isCapturing -> Unit
-            cachedJob?.hasBceBook == true && readerConnected && supportsBceBook ->
-                vm.sendCachedBceToReader(cachedJob.jobId)
-            cachedJob != null && cachedJob.needsPhonePull && !cachedJob.pulling ->
-                vm.pullRemoteJob(cachedJob.jobId)
+            isCapturing || isPulling -> Unit
+            (isOnPhone || isOnReader) && effectiveJobId != null ->
+                vm.sendCachedBceToReader(effectiveJobId)
+            isCapturedOnServer && effectiveJobId != null ->
+                vm.pullRemoteJob(effectiveJobId)
             else -> vm.prepareCarrelCastCatalogBook(liveBook)
         }
     }
 
     val progressSubtitle = when {
         isCapturing -> if (pagesCaptured > 0) "Capturing $pagesCaptured pages…" else "Capturing…"
-        isPulling -> "Downloading (${cachedJob?.phoneCachedPages ?: 0}/${cachedJob?.serverPages ?: 0})…"
+        isPulling -> "Downloading encrypted book…"
         remote.sendingPreviewBmp -> "Sending preview to reader…"
         directTouchMode -> "Direct touch mode"
         else -> null
@@ -2274,15 +2428,48 @@ fun CarrelCastBookReaderModal(
                 )
 
                 if (isCapturing || isPulling || remote.sendingPreviewBmp) {
-                    LinearProgressIndicator(
+                    Surface(
+                        tonalElevation = 4.dp,
+                        shadowElevation = 2.dp,
                         modifier = Modifier
                             .fillMaxWidth()
-                            .height(2.dp)
                             .align(Alignment.TopCenter),
-                    )
+                    ) {
+                        Column(Modifier.fillMaxWidth()) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 12.dp, vertical = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                            ) {
+                                Text(
+                                    text = when {
+                                        isCapturing -> if (pagesCaptured > 0) {
+                                            "Capturing pages ($pagesCaptured)…"
+                                        } else {
+                                            "Starting capture…"
+                                        }
+                                        isPulling -> "Downloading encrypted book (.bce)…"
+                                        else -> "Sending preview to reader…"
+                                    },
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                if (isCapturing && effectiveJobId != null) {
+                                    TextButton(
+                                        onClick = { vm.stopRemoteCapture(effectiveJobId) },
+                                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                                    ) { Text("Stop") }
+                                }
+                            }
+                            LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                        }
+                    }
                 }
 
-                if (directTouchMode) {
+                if (directTouchMode && !isCapturing && !isPulling) {
                     FilledTonalButton(
                         onClick = { directTouchMode = false },
                         contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
@@ -2424,14 +2611,14 @@ fun CarrelCastBookReaderModal(
 
                     if (isCapturing || isPulling || isReadyOnPhone || isOnReader) {
                         val statusLine = when {
-                            isOnReader -> "Synced to reader"
+                            isOnReader -> "Synced to reader ✓"
                             isCapturing -> if (pagesCaptured > 0) "Capturing $pagesCaptured pages…" else "Capturing…"
-                            isPulling -> "Downloading (${cachedJob?.phoneCachedPages ?: 0}/${cachedJob?.serverPages ?: 0} pages)…"
-                            isReadyOnPhone -> if (cachedJob?.hasBceBook == true) {
-                                "Encrypted .bce ready on phone"
-                            } else {
-                                "Ready on phone ($pagesCaptured pages)"
+                            isPulling -> "Downloading encrypted book (.bce)…"
+                            isOnPhone -> {
+                                val kb = ((cachedJob?.bceSizeBytes ?: 0L) / 1024L).coerceAtLeast(1L)
+                                "Encrypted .bce on phone ($kb KB) — ready to send"
                             }
+                            isCapturedOnServer -> "Captured on CarrelCast ($pagesCaptured pages) — tap below to download & send"
                             else -> ""
                         }
                         if (statusLine.isNotEmpty()) {
@@ -2440,6 +2627,9 @@ fun CarrelCastBookReaderModal(
                                 style = MaterialTheme.typography.labelMedium,
                                 color = if (isOnReader) STATUS_GREEN else MaterialTheme.colorScheme.primary,
                             )
+                        }
+                        if (isCapturing || isPulling) {
+                            LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
                         }
                     }
 
