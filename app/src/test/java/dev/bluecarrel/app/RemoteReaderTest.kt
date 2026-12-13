@@ -13,6 +13,7 @@ import dev.bluecarrel.app.data.RemoteInput
 import dev.bluecarrel.app.data.RemotePageCache
 import dev.bluecarrel.app.data.RemotePageSource
 import dev.bluecarrel.app.data.RemoteReaderProtocol
+import dev.bluecarrel.app.data.X4ReaderTapAction
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
@@ -812,5 +813,49 @@ class RemoteReaderTest {
         assertEquals("Mobile number", httpFocus.placeholder)
 
         assertNull(RemoteReaderProtocol.parseInputFocusFromResponse("""{"ok":true}"""))
+    }
+
+    @Test
+    fun mapX4ReaderTapZone_matchesX4Pro4x4Grid() {
+        val w = 480f
+        val h = 800f
+        val colCenters = listOf(60f, 180f, 300f, 420f)
+        val rowCenters = listOf(100f, 300f, 500f, 700f)
+
+        val expectedNormal = listOf(
+            listOf(X4ReaderTapAction.PREV_PAGE, X4ReaderTapAction.TOP_MENU, X4ReaderTapAction.TOP_MENU, X4ReaderTapAction.NEXT_PAGE),
+            listOf(X4ReaderTapAction.PREV_PAGE, X4ReaderTapAction.NEXT_PAGE, X4ReaderTapAction.NEXT_PAGE, X4ReaderTapAction.NEXT_PAGE),
+            listOf(X4ReaderTapAction.PREV_PAGE, X4ReaderTapAction.NEXT_PAGE, X4ReaderTapAction.NEXT_PAGE, X4ReaderTapAction.NEXT_PAGE),
+            listOf(X4ReaderTapAction.PREV_PAGE, X4ReaderTapAction.READER_MENU, X4ReaderTapAction.READER_MENU, X4ReaderTapAction.NEXT_PAGE),
+        )
+        for (r in 0..3) {
+            for (c in 0..3) {
+                assertEquals(
+                    "normal grid cell (row=$r, col=$c)",
+                    expectedNormal[r][c],
+                    RemoteReaderProtocol.mapX4ReaderTapZone(colCenters[c], rowCenters[r], w, h, invertedTap = false),
+                )
+            }
+        }
+
+        // Inverted mode swaps outer columns while keeping centre block as NEXT_PAGE and top/bottom centre menus unchanged.
+        val expectedInverted = listOf(
+            listOf(X4ReaderTapAction.NEXT_PAGE, X4ReaderTapAction.TOP_MENU, X4ReaderTapAction.TOP_MENU, X4ReaderTapAction.PREV_PAGE),
+            listOf(X4ReaderTapAction.NEXT_PAGE, X4ReaderTapAction.NEXT_PAGE, X4ReaderTapAction.NEXT_PAGE, X4ReaderTapAction.PREV_PAGE),
+            listOf(X4ReaderTapAction.NEXT_PAGE, X4ReaderTapAction.NEXT_PAGE, X4ReaderTapAction.NEXT_PAGE, X4ReaderTapAction.PREV_PAGE),
+            listOf(X4ReaderTapAction.NEXT_PAGE, X4ReaderTapAction.READER_MENU, X4ReaderTapAction.READER_MENU, X4ReaderTapAction.PREV_PAGE),
+        )
+        for (r in 0..3) {
+            for (c in 0..3) {
+                assertEquals(
+                    "inverted grid cell (row=$r, col=$c)",
+                    expectedInverted[r][c],
+                    RemoteReaderProtocol.mapX4ReaderTapZone(colCenters[c], rowCenters[r], w, h, invertedTap = true),
+                )
+            }
+        }
+
+        // Degenerate zero-size viewport falls back safely without throwing.
+        assertEquals(X4ReaderTapAction.NEXT_PAGE, RemoteReaderProtocol.mapX4ReaderTapZone(10f, 10f, 0f, 0f))
     }
 }

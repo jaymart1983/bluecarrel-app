@@ -276,6 +276,14 @@ sealed class RemoteInput {
     }
 }
 
+/** Tap-zone actions mirrored from the X4 Pro 4×4 reader grid (`ReaderUtils.h`). */
+enum class X4ReaderTapAction {
+    PREV_PAGE,
+    NEXT_PAGE,
+    TOP_MENU,
+    READER_MENU,
+}
+
 /**
  * Pure protocol helpers, coordinate transforms, clamping, URL construction, and JSON
  * parsers for the CarrelCast server. Kept free of Android framework calls
@@ -373,6 +381,45 @@ object RemoteReaderProtocol {
         val devX = (normX * (dw - 1)).roundToInt().coerceIn(0, dw - 1)
         val devY = (normY * (dh - 1)).roundToInt().coerceIn(0, dh - 1)
         return devX to devY
+    }
+
+    /**
+     * Maps a tap at ([x], [y]) inside a reader surface of size ([width], [height])
+     * using the exact 4×4 tap grid from the X4 Pro firmware (`ReaderUtils.h`):
+     *
+     * - Left column (0..W/4, full height): [X4ReaderTapAction.PREV_PAGE] (or NEXT when inverted)
+     * - Right column (3W/4..W, full height): [X4ReaderTapAction.NEXT_PAGE] (or PREV when inverted)
+     * - Top center (W/4..3W/4, 0..H/4): [X4ReaderTapAction.TOP_MENU]
+     * - Middle center (W/4..3W/4, H/4..3H/4): [X4ReaderTapAction.NEXT_PAGE]
+     * - Bottom center (W/4..3W/4, 3H/4..H): [X4ReaderTapAction.READER_MENU]
+     */
+    fun mapX4ReaderTapZone(
+        x: Float,
+        y: Float,
+        width: Float,
+        height: Float,
+        invertedTap: Boolean = false,
+    ): X4ReaderTapAction {
+        if (width <= 0f || height <= 0f) return X4ReaderTapAction.NEXT_PAGE
+        val col = width / 4f
+        val row = height / 4f
+        val rightCol = width - col
+        val bottomRow = height - row
+
+        val clampedX = x.coerceIn(0f, width)
+        val clampedY = y.coerceIn(0f, height)
+
+        if (clampedX < col) {
+            return if (invertedTap) X4ReaderTapAction.NEXT_PAGE else X4ReaderTapAction.PREV_PAGE
+        }
+        if (clampedX >= rightCol) {
+            return if (invertedTap) X4ReaderTapAction.PREV_PAGE else X4ReaderTapAction.NEXT_PAGE
+        }
+        return when {
+            clampedY < row -> X4ReaderTapAction.TOP_MENU
+            clampedY >= bottomRow -> X4ReaderTapAction.READER_MENU
+            else -> X4ReaderTapAction.NEXT_PAGE
+        }
     }
 
     /** Builds the WebSocket URL for `/api/stream`, converting `http(s)` to `ws(s)`. */
