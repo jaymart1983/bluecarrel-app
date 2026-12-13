@@ -213,6 +213,22 @@ data class LinkPicker(
     val note: String? = null,
 )
 
+/**
+ * Local app-side "Link to Calibre metadata" picker for any non-CWA Store book
+ * (CarrelCast, OPDS, Kobo, cloud folder). Linking stores CWA metadata + cover URL
+ * locally without modifying CWA or the origin source.
+ */
+data class SourceLinkPicker(
+    val sourceId: String,
+    val sourceBookId: String,
+    val title: String,
+    val query: String,
+    val currentLinkedTitle: String? = null,
+    val searching: Boolean = false,
+    val results: List<Book> = emptyList(),
+    val note: String? = null,
+)
+
 /** A one-line outcome shown on the reader-settings screen. */
 data class SettingsNotice(val text: String, val isError: Boolean)
 
@@ -392,6 +408,10 @@ data class UiState(
     val readerDutyIntervalMs: Long = 0,
     /** The "Link to Calibre book" picker, while open. */
     val linkPicker: LinkPicker? = null,
+    /** The local "Link to Calibre metadata" picker for CarrelCast / other Store sources. */
+    val sourceLinkPicker: SourceLinkPicker? = null,
+    /** Persisted local links from non-CWA Store books to CWA metadata & cover art. */
+    val sourceBookLinks: Map<String, SourceBookLink> = emptyMap(),
     val permissionsGranted: Boolean = true,
     val transfer: TransferProgress? = null,
 
@@ -1043,6 +1063,9 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     private var resumeAnswer: CompletableDeferred<Boolean>? = null
     private var lastAppReaderSyncAt = 0L
     private val books = BookStore(app)
+    private val sourceBookLinkStore by lazy {
+        SourceBookLinkStore(File(app.filesDir, SourceBookLinkStore.FILENAME))
+    }
     val covers by lazy { CoverCache(http, app.cacheDir) { _state.value.config.base } }
 
     // OPDS, kosync and the update page are reached over HTTP; only the reader is on BLE.
@@ -1280,6 +1303,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             val storedHardware = runCatching { settings.loadPairedReaderHardware() }.getOrDefault(ReaderHardwareInfo())
             val storedName = runCatching { pairingStore.deviceName.first() }.getOrDefault("")
             val sources = withContext(Dispatchers.IO) { bookSourceStore.list() }
+            val savedSourceLinks = withContext(Dispatchers.IO) { sourceBookLinkStore.all() }
             val catalogSources = sources.filter { it.type != BookSourceType.CARRELCAST }
             val defaultSourceId = if (config.serverConfigured || catalogSources.isEmpty()) "cwa" else catalogSources.first().id
             val defaultCarrelCastId = sources.firstOrNull { it.type == BookSourceType.CARRELCAST }?.id
@@ -1294,6 +1318,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 hasStoredPairing = identity != null,
                 storedHostId = identity?.hostId,
                 bookSources = sources,
+                sourceBookLinks = savedSourceLinks,
                 activeStoreSourceId = defaultSourceId,
                 remote = _state.value.remote.copy(activeCarrelCastSourceId = defaultCarrelCastId),
             )
@@ -4427,19 +4452,41 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         bceFile: File,
         remoteFilename: String,
     ) {
-        val kinds = _state.value.device?.uploadKinds.orEmpty()
+        val st = _state.value
+        val kinds = st.device?.uploadKinds.orEmpty()
         if (kinds.isNotEmpty() && "book_meta" !in kinds) return
 
-        val catalogMatch = _state.value.remote.catalogBooks.firstOrNull { it.jobId == job.jobId }
-            ?: _state.value.remote.catalogBooks.firstOrNull {
+        val catalogMatch = st.remote.catalogBooks.firstOrNull { it.jobId == job.jobId }
+            ?: st.remote.catalogBooks.firstOrNull {
                 it.title.equals(job.title, ignoreCase = true)
             }
+        val ccSourceId = st.activeStoreCarrelCastSource?.id
+            ?: st.activeCarrelCastSource?.id
+            ?: UiState.LEGACY_CARRELCAST_SOURCE_ID
+        val cwaLink = if (catalogMatch != null) {
+            CrossSourceBookIndex.resolveCwaLink(
+                sourceId = ccSourceId,
+                book = catalogMatch,
+                manualLinks = st.sourceBookLinks,
+                cwaBooks = if (st.config.serverConfigured) st.cwaCatalogBooks else emptyList(),
+            )
+        } else {
+            null
+        }
         val coverBitmap = runCatching {
-            val coverUrl = catalogMatch?.coverUrl?.trim()?.takeIf { it.isNotEmpty() }
-            if (coverUrl != null) {
-                remoteClientOrNull()?.fetchCoverBitmap(coverUrl)
+            val cwaCoverUrl = cwaLink?.cwaCoverUrl?.trim()?.takeIf { it.isNotEmpty() }
+            val cwaBmp = if (cwaCoverUrl != null) {
+                covers.get(cwaCoverUrl, st.config.username, st.config.password)
             } else {
                 null
+            }
+            cwaBmp ?: run {
+                val coverUrl = catalogMatch?.coverUrl?.trim()?.takeIf { it.isNotEmpty() }
+                if (coverUrl != null) {
+                    remoteClientOrNull()?.fetchCoverBitmap(coverUrl)
+                } else {
+                    null
+                }
             } ?: remotePageCache.thumbnailFile(job.jobId)?.let { thumbFile ->
                 withContext(Dispatchers.IO) {
                     BitmapFactory.decodeFile(thumbFile.absolutePath)
@@ -4455,13 +4502,19 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             }.getOrNull()
         }
 
+        val effectiveTitle = cwaLink?.cwaTitle?.takeIf { it.isNotBlank() }
+            ?: catalogMatch?.title?.takeIf { it.isNotBlank() }
+            ?: job.title
+        val effectiveAuthor = cwaLink?.cwaAuthor?.takeIf { it.isNotBlank() }
+            ?: catalogMatch?.author.orEmpty()
+        val effectiveDescription = cwaLink?.cwaDescription.orEmpty()
         val safeId = CatalogContainer.sanitizeId(catalogMatch?.id ?: job.jobId, fallback = remoteFilename)
         val item = CatalogContainer.Item(
             calibreUuid = "",
             id = safeId,
-            title = catalogMatch?.title?.takeIf { it.isNotBlank() } ?: job.title,
-            author = catalogMatch?.author.orEmpty(),
-            description = "",
+            title = effectiveTitle,
+            author = effectiveAuthor,
+            description = effectiveDescription,
             filename = remoteFilename,
             format = "BCE",
             size = bceFile.length(),
@@ -5418,6 +5471,128 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             it.copy(message = if (ok) "Linked to \"${book.title}\"" else "Could not download \"${book.title}\"")
         }
         if (ok) loadLibrary()
+    }
+
+    /**
+     * Opens the local "Link to Calibre metadata" picker for any CarrelCast or other
+     * non-CWA Store book. Does not write to CWA or the origin source.
+     */
+    fun openSourceLinkPicker(
+        sourceId: String,
+        sourceBookId: String,
+        title: String,
+        author: String = "",
+    ) {
+        val existing = _state.value.sourceBookLinks[SourceBookLink.keyOf(sourceId, sourceBookId)]
+        val initialQuery = title.trim().ifBlank { author.trim() }
+        _state.value = _state.value.copy(
+            sourceLinkPicker = SourceLinkPicker(
+                sourceId = sourceId,
+                sourceBookId = sourceBookId,
+                title = title,
+                query = initialQuery,
+                currentLinkedTitle = existing?.cwaTitle,
+            ),
+        )
+        searchSourceLinkPicker()
+    }
+
+    fun setSourceLinkQuery(q: String) {
+        val p = _state.value.sourceLinkPicker ?: return
+        _state.value = _state.value.copy(sourceLinkPicker = p.copy(query = q))
+    }
+
+    fun dismissSourceLinkPicker() {
+        _state.value = _state.value.copy(sourceLinkPicker = null)
+    }
+
+    fun searchSourceLinkPicker() = viewModelScope.launch {
+        val p = _state.value.sourceLinkPicker ?: return@launch
+        val c = _state.value.config
+        if (!c.serverConfigured) {
+            _state.value = _state.value.copy(
+                sourceLinkPicker = p.copy(note = "Configure Calibre-Web in Settings to link metadata"),
+            )
+            return@launch
+        }
+        val q = p.query.trim()
+        _state.value = _state.value.copy(sourceLinkPicker = p.copy(searching = true, note = null))
+        val found = if (q.isEmpty()) {
+            Result.success(_state.value.cwaCatalogBooks.ifEmpty { catalogueBooks })
+        } else {
+            runCatching { OpdsClient(http, c.opdsUrl, c.username, c.password).search(q) }
+        }
+        val now = _state.value.sourceLinkPicker?.takeIf {
+            it.sourceId == p.sourceId && it.sourceBookId == p.sourceBookId
+        } ?: return@launch
+        val list = found.getOrDefault(emptyList())
+        _state.value = _state.value.copy(
+            sourceLinkPicker = now.copy(
+                searching = false,
+                results = list,
+                note = when {
+                    found.isFailure -> "Search failed"
+                    list.isEmpty() -> "Nothing matched in Calibre"
+                    else -> null
+                },
+            ),
+        )
+    }
+
+    /** Saves a local app-side link from a CarrelCast or other Store book to a CWA [Book] and caches its cover. */
+    fun linkSourceBookToCwa(sourceId: String, sourceBookId: String, cwaBook: Book) = viewModelScope.launch {
+        val link = SourceBookLink.fromCwaBook(
+            sourceId = sourceId,
+            sourceBookId = sourceBookId,
+            cwaBook = cwaBook,
+            autoMatched = false,
+        )
+        val updated = withContext(Dispatchers.IO) { sourceBookLinkStore.put(link) }
+        _state.value = _state.value.copy(
+            sourceLinkPicker = null,
+            sourceBookLinks = updated,
+            message = "Linked metadata to \"${cwaBook.title}\"",
+        )
+        // Warm CoverCache so the linked CWA cover stays available offline too.
+        val coverUrl = link.cwaCoverUrl
+        val cfg = _state.value.config
+        if (!coverUrl.isNullOrBlank() && cfg.serverConfigured) {
+            runCatching { covers.get(coverUrl, cfg.username, cfg.password) }
+        }
+    }
+
+    /** Removes a local app-side CWA link for a CarrelCast or other Store book. */
+    fun unlinkSourceBookFromCwa(sourceId: String, sourceBookId: String) = viewModelScope.launch {
+        val updated = withContext(Dispatchers.IO) {
+            sourceBookLinkStore.remove(sourceId, sourceBookId)
+        }
+        _state.value = _state.value.copy(
+            sourceLinkPicker = null,
+            sourceBookLinks = updated,
+            message = "Unlinked Calibre metadata",
+        )
+    }
+
+    /**
+     * Loads a cover bitmap preferring a linked CWA cover (fetched via [CoverCache] with CWA auth
+     * and cached on disk for offline display) and falling back to the origin source's cover URL.
+     */
+    suspend fun loadAugmentedCover(
+        cwaCoverUrl: String?,
+        sourceCoverUrl: String?,
+        useCarrelCastClient: Boolean = false,
+    ): Bitmap? {
+        val cfg = _state.value.config
+        val cwaUrl = cwaCoverUrl?.trim()?.takeIf { it.isNotEmpty() }
+        if (cwaUrl != null) {
+            covers.get(cwaUrl, cfg.username, cfg.password)?.let { return it }
+        }
+        val fallbackUrl = sourceCoverUrl?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+        return if (useCarrelCastClient) {
+            loadCarrelCastCover(fallbackUrl)
+        } else {
+            covers.get(fallbackUrl, "", "")
+        }
     }
 
     /**

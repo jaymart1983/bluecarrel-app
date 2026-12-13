@@ -63,6 +63,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.bluecarrel.app.MainViewModel
 import dev.bluecarrel.app.RemoteStreamState
 import dev.bluecarrel.app.UiState
+import dev.bluecarrel.app.data.AugmentedBookMetadata
 import dev.bluecarrel.app.data.CarrelCastCatalogBook
 import dev.bluecarrel.app.data.RemoteCachedJobState
 import dev.bluecarrel.app.data.RemoteDisplayConfig
@@ -71,6 +72,8 @@ import dev.bluecarrel.app.data.RemoteInput
 import dev.bluecarrel.app.data.RemoteInputFocus
 import dev.bluecarrel.app.data.RemoteReaderProtocol
 import dev.bluecarrel.app.data.RemoteReaderSite
+import dev.bluecarrel.app.data.SourceBookLink
+import dev.bluecarrel.app.data.SourceBookLinkStore
 import dev.bluecarrel.app.data.X4ReaderTapAction
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -1620,7 +1623,10 @@ fun CarrelCastAdminModal(
 fun CarrelCastStorePane(
     vm: MainViewModel,
     state: UiState,
+    sourceId: String = UiState.LEGACY_CARRELCAST_SOURCE_ID,
+    cwaLinkFor: (CarrelCastCatalogBook) -> SourceBookLink? = { null },
     otherSourcesFor: (CarrelCastCatalogBook) -> List<String> = { emptyList() },
+    onLinkToCwa: (CarrelCastCatalogBook) -> Unit = {},
     onOpenCarrelCastAdmin: () -> Unit,
     onOpenSources: () -> Unit,
 ) {
@@ -1635,14 +1641,18 @@ fun CarrelCastStorePane(
         }
     }
 
-    val filteredBooks = remember(remote.catalogBooks, filter) {
+    val filteredBooks = remember(remote.catalogBooks, filter, state.sourceBookLinks, state.cwaCatalogBooks) {
         val q = filter.trim().lowercase()
         if (q.isEmpty()) {
             remote.catalogBooks
         } else {
             remote.catalogBooks.filter { book ->
+                val aug = SourceBookLinkStore.augmentCarrelCast(book, cwaLinkFor(book))
                 q in book.title.lowercase() ||
                     q in book.author.lowercase() ||
+                    q in aug.title.lowercase() ||
+                    q in aug.author.lowercase() ||
+                    q in aug.seriesLabel.lowercase() ||
                     q in book.site.lowercase()
             }
         }
@@ -1812,17 +1822,28 @@ fun CarrelCastStorePane(
                         val cachedJob = book.jobId?.let { jid ->
                             remote.jobs.firstOrNull { it.jobId == jid }
                         }
+                        val cwaLink = cwaLinkFor(book)
+                        val augmented = SourceBookLinkStore.augmentCarrelCast(book, cwaLink)
                         CarrelCastCatalogBookRow(
                             book = book,
+                            augmented = augmented,
+                            cwaConfigured = state.config.serverConfigured,
                             cachedJob = cachedJob,
                             preparing = book.id in remote.preparingBookIds,
                             readerConnected = state.connected && state.authorized,
                             alsoInSources = otherSourcesFor(book),
-                            loadCover = { url -> vm.loadCarrelCastCover(url) },
+                            loadCover = {
+                                vm.loadAugmentedCover(
+                                    cwaCoverUrl = augmented.cwaCoverUrl,
+                                    sourceCoverUrl = augmented.sourceCoverUrl,
+                                    useCarrelCastClient = true,
+                                )
+                            },
                             onOpenBook = {
                                 readerModalBook = book
                                 vm.openCarrelCastBook(book)
                             },
+                            onLinkToCwa = { onLinkToCwa(book) },
                             onPrepare = { vm.prepareCarrelCastCatalogBook(book) },
                             onPullCached = { jid -> vm.pullRemoteJob(jid) },
                             onSendBce = { jid -> vm.sendCachedBceToReader(jid) },
@@ -1836,10 +1857,17 @@ fun CarrelCastStorePane(
     }
 
     readerModalBook?.let { selectedBook ->
+        val selectedLink = cwaLinkFor(selectedBook)
         CarrelCastBookReaderModal(
             book = selectedBook,
+            sourceId = sourceId,
+            augmented = SourceBookLinkStore.augmentCarrelCast(selectedBook, selectedLink),
             vm = vm,
             state = state,
+            onLinkToCwa = { onLinkToCwa(selectedBook) },
+            onUnlinkFromCwa = if (selectedLink != null && !selectedLink.autoMatched) {
+                { vm.unlinkSourceBookFromCwa(sourceId, selectedBook.id) }
+            } else null,
             onDismiss = { readerModalBook = null },
         )
     }
@@ -1954,19 +1982,30 @@ private fun CarrelCastActiveCaptureBanner(
 @Composable
 private fun CarrelCastCatalogBookRow(
     book: CarrelCastCatalogBook,
+    augmented: AugmentedBookMetadata = SourceBookLinkStore.augmentCarrelCast(book, null),
+    cwaConfigured: Boolean = false,
     cachedJob: RemoteCachedJobState?,
     preparing: Boolean,
     readerConnected: Boolean,
     alsoInSources: List<String> = emptyList(),
-    loadCover: suspend (String) -> Bitmap?,
+    loadCover: suspend () -> Bitmap?,
     onOpenBook: () -> Unit,
+    onLinkToCwa: () -> Unit = {},
     onPrepare: () -> Unit,
     onPullCached: (String) -> Unit,
     onSendBce: (String) -> Unit,
     onStopCapture: (String) -> Unit,
 ) {
-    val cover by produceState<Bitmap?>(initialValue = null, key1 = book.coverUrl) {
-        value = book.coverUrl?.takeIf { it.isNotBlank() }?.let { loadCover(it) }
+    val cover by produceState<Bitmap?>(
+        initialValue = null,
+        key1 = augmented.cwaCoverUrl,
+        key2 = augmented.sourceCoverUrl,
+    ) {
+        value = if (!augmented.cwaCoverUrl.isNullOrBlank() || !augmented.sourceCoverUrl.isNullOrBlank()) {
+            loadCover()
+        } else {
+            null
+        }
     }
 
     val effectiveJobId = cachedJob?.jobId ?: book.jobId
@@ -2028,13 +2067,13 @@ private fun CarrelCastCatalogBookRow(
                 if (cover != null) {
                     Image(
                         bitmap = cover!!.asImageBitmap(),
-                        contentDescription = book.title,
+                        contentDescription = augmented.title,
                         contentScale = ContentScale.Crop,
                         modifier = Modifier.fillMaxSize(),
                     )
                 } else {
                     Text(
-                        book.title.take(2).uppercase(),
+                        augmented.title.take(2).uppercase(),
                         style = MaterialTheme.typography.labelMedium,
                         color = Color.DarkGray,
                     )
@@ -2046,15 +2085,19 @@ private fun CarrelCastCatalogBookRow(
                 verticalArrangement = Arrangement.spacedBy(3.dp),
             ) {
                 Text(
-                    book.title,
+                    augmented.title,
                     style = MaterialTheme.typography.titleSmall,
                     fontWeight = FontWeight.Medium,
                     maxLines = 2,
                     overflow = TextOverflow.Ellipsis,
                 )
-                if (book.author.isNotBlank()) {
+                val authorLine = listOfNotNull(
+                    augmented.author.takeIf { it.isNotBlank() },
+                    augmented.seriesLabel.takeIf { it.isNotBlank() },
+                ).joinToString(" · ")
+                if (authorLine.isNotBlank()) {
                     Text(
-                        book.author,
+                        authorLine,
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         maxLines = 1,
@@ -2085,6 +2128,36 @@ private fun CarrelCastCatalogBookRow(
                             sources = alsoInSources,
                             modifier = Modifier.align(Alignment.CenterVertically),
                         )
+                    }
+                    if (cwaConfigured) {
+                        Surface(
+                            shape = RoundedCornerShape(4.dp),
+                            color = if (augmented.isManuallyLinked) {
+                                MaterialTheme.colorScheme.primaryContainer
+                            } else {
+                                MaterialTheme.colorScheme.surfaceVariant
+                            },
+                            modifier = Modifier
+                                .align(Alignment.CenterVertically)
+                                .clip(RoundedCornerShape(4.dp))
+                                .clickable(onClick = onLinkToCwa),
+                        ) {
+                            Text(
+                                text = when {
+                                    augmented.isManuallyLinked -> "CWA Linked"
+                                    augmented.isCwaAugmented -> "CWA Matched"
+                                    else -> "+ Link CWA"
+                                },
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (augmented.isManuallyLinked) {
+                                    MaterialTheme.colorScheme.onPrimaryContainer
+                                } else {
+                                    MaterialTheme.colorScheme.onSurfaceVariant
+                                },
+                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp),
+                                maxLines = 1,
+                            )
+                        }
                     }
                     Text(
                         statusText,
@@ -2172,13 +2245,18 @@ private fun CarrelCastCatalogBookRow(
 @Composable
 fun CarrelCastBookReaderModal(
     book: CarrelCastCatalogBook,
+    sourceId: String = UiState.LEGACY_CARRELCAST_SOURCE_ID,
+    augmented: AugmentedBookMetadata = SourceBookLinkStore.augmentCarrelCast(book, null),
     vm: MainViewModel,
     state: UiState,
+    onLinkToCwa: () -> Unit = {},
+    onUnlinkFromCwa: (() -> Unit)? = null,
     onDismiss: () -> Unit,
 ) {
     val remote = state.remote
     val frame by vm.remoteFrame.collectAsStateWithLifecycle()
     val liveBook = remote.catalogBooks.firstOrNull { it.id == book.id } ?: book
+    val displayTitle = augmented.title.ifBlank { liveBook.title }
     val cachedJob = liveBook.jobId?.let { jid ->
         remote.jobs.firstOrNull { it.jobId == jid }
     }
@@ -2256,6 +2334,7 @@ fun CarrelCastBookReaderModal(
         isPulling -> "Downloading encrypted book…"
         remote.sendingPreviewBmp -> "Sending preview to reader…"
         directTouchMode -> "Direct touch mode"
+        augmented.seriesLabel.isNotBlank() -> augmented.seriesLabel
         else -> null
     }
 
@@ -2281,7 +2360,7 @@ fun CarrelCastBookReaderModal(
                     title = {
                         Column {
                             Text(
-                                liveBook.title,
+                                displayTitle,
                                 style = MaterialTheme.typography.titleMedium,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
@@ -2344,6 +2423,29 @@ fun CarrelCastBookReaderModal(
                                         triggerSendToReader()
                                     },
                                 )
+                                if (state.config.serverConfigured) {
+                                    DropdownMenuItem(
+                                        text = {
+                                            Text(
+                                                if (augmented.isManuallyLinked) "Change Calibre link…"
+                                                else "Link to Calibre metadata…"
+                                            )
+                                        },
+                                        onClick = {
+                                            showOverflowMenu = false
+                                            onLinkToCwa()
+                                        },
+                                    )
+                                    if (onUnlinkFromCwa != null) {
+                                        DropdownMenuItem(
+                                            text = { Text("Unlink Calibre metadata") },
+                                            onClick = {
+                                                showOverflowMenu = false
+                                                onUnlinkFromCwa()
+                                            },
+                                        )
+                                    }
+                                }
                                 HorizontalDivider()
                                 DropdownMenuItem(
                                     text = { Text("E-Ink 1-Bit Preview") },
@@ -2711,6 +2813,8 @@ private fun CarrelCastFullScreenViewport(
         modifier = modifier
             .background(surfaceColor)
             .pointerInput(display.width, display.height) {
+                val tapSlopPx = maxOf(viewConfiguration.touchSlop * 1.5f, 36f)
+                val swipeMinPx = maxOf(viewConfiguration.touchSlop * 2.5f, 64f)
                 awaitEachGesture {
                     val down = awaitFirstDown(requireUnconsumed = false)
                     val startPos: Offset = down.position
@@ -2731,7 +2835,7 @@ private fun CarrelCastFullScreenViewport(
                             (lastPos.y - startPos.y).toDouble(),
                         ).toFloat()
                         if (dist > movedDistance) movedDistance = dist
-                        if (movedDistance > 12f) {
+                        if (movedDistance > tapSlopPx * 0.5f) {
                             change.consume()
                         }
                         if (!change.pressed) break
@@ -2741,7 +2845,7 @@ private fun CarrelCastFullScreenViewport(
                     val vh = size.height.toFloat()
                     val disp = latestDisplay
 
-                    if (movedDistance < 18f) {
+                    if (movedDistance <= tapSlopPx) {
                         if (latestDirectTouch) {
                             val (sx, sy) = RemoteReaderProtocol.mapViewToDevice(
                                 startPos.x, startPos.y, vw, vh, disp.width, disp.height
@@ -2759,10 +2863,14 @@ private fun CarrelCastFullScreenViewport(
                     } else {
                         val dx = lastPos.x - startPos.x
                         val dy = lastPos.y - startPos.y
-                        if (!latestDirectTouch && abs(dx) >= 48f && abs(dx) > abs(dy)) {
-                            latestOnTapZone(
-                                if (dx < 0f) X4ReaderTapAction.NEXT_PAGE else X4ReaderTapAction.PREV_PAGE
-                            )
+                        if (!latestDirectTouch) {
+                            // Paginated book reader mode: horizontal swipes turn pages; never
+                            // send vertical scroll wheel events unless Direct Touch is enabled.
+                            if (abs(dx) >= swipeMinPx && abs(dx) > abs(dy)) {
+                                latestOnTapZone(
+                                    if (dx < 0f) X4ReaderTapAction.NEXT_PAGE else X4ReaderTapAction.PREV_PAGE
+                                )
+                            }
                         } else {
                             val (sx, sy) = RemoteReaderProtocol.mapViewToDevice(
                                 startPos.x, startPos.y, vw, vh, disp.width, disp.height

@@ -294,11 +294,13 @@ class CrossSourceBookIndex(
             carrelCastBooks: List<CarrelCastCatalogBook>,
             carrelCastSourceId: String,
             carrelCastSourceLabel: String = DEFAULT_CARRELCAST_LABEL,
+            sourceBookLinks: Map<String, SourceBookLink> = emptyMap(),
         ): CrossSourceBookIndex {
             val refs = ArrayList<StoreSourceBookRef>(
                 (if (cwaConfigured) cwaBooks.size else 0) +
                     externalSourceBooksCache.values.sumOf { it.size } +
-                    carrelCastBooks.size
+                    carrelCastBooks.size +
+                    sourceBookLinks.size * 2
             )
 
             if (cwaConfigured) {
@@ -322,38 +324,191 @@ class CrossSourceBookIndex(
                 val cfg = sourceById[sourceId] ?: continue
                 val label = cfg.name.ifBlank { cfg.type.label }
                 for (b in books) {
+                    val link = sourceBookLinks[SourceBookLink.keyOf(sourceId, b.id)]
                     refs.add(
                         StoreSourceBookRef(
                             sourceId = sourceId,
                             sourceLabel = label,
                             title = b.title,
                             author = b.author,
-                            asin = b.asin.ifBlank { null },
-                            isbn = b.isbn.ifBlank { null },
-                            calibreUuid = b.id.takeIf { it.startsWith("urn:uuid:", ignoreCase = true) },
+                            asin = b.asin.ifBlank { link?.cwaAsin?.ifBlank { null } },
+                            isbn = b.isbn.ifBlank { link?.cwaIsbn?.ifBlank { null } },
+                            calibreUuid = b.id.takeIf { it.startsWith("urn:uuid:", ignoreCase = true) }
+                                ?: link?.cwaBookId?.takeIf { it.startsWith("urn:uuid:", ignoreCase = true) },
                         )
                     )
+                    if (link != null && cwaConfigured) {
+                        // Bridge explicitly linked books even when titles/authors differ.
+                        refs.add(
+                            StoreSourceBookRef(
+                                sourceId = sourceId,
+                                sourceLabel = label,
+                                title = link.cwaTitle,
+                                author = link.cwaAuthor,
+                                asin = link.cwaAsin.ifBlank { null },
+                                isbn = link.cwaIsbn.ifBlank { null },
+                                calibreUuid = link.cwaBookId.takeIf { it.startsWith("urn:uuid:", ignoreCase = true) },
+                            )
+                        )
+                        refs.add(
+                            StoreSourceBookRef(
+                                sourceId = CWA_SOURCE_ID,
+                                sourceLabel = CWA_SOURCE_LABEL,
+                                title = b.title,
+                                author = b.author,
+                                asin = b.asin.ifBlank { link.cwaAsin.ifBlank { null } },
+                                isbn = b.isbn.ifBlank { link.cwaIsbn.ifBlank { null } },
+                                calibreUuid = link.cwaBookId.takeIf { it.startsWith("urn:uuid:", ignoreCase = true) },
+                            )
+                        )
+                    }
                 }
             }
 
             if (carrelCastBooks.isNotEmpty() && carrelCastSourceId.isNotBlank()) {
                 val ccLabel = carrelCastSourceLabel.ifBlank { DEFAULT_CARRELCAST_LABEL }
                 for (b in carrelCastBooks) {
+                    val link = sourceBookLinks[SourceBookLink.keyOf(carrelCastSourceId, b.id)]
+                    val ccAsin = extractAsinFromCarrelCastId(b.id)
+                    val ccIsbn = extractIsbnFromCarrelCastId(b.id)
+                    val ccUuid = BookIdentity.normalizeCalibreUuid(b.id)
                     refs.add(
                         StoreSourceBookRef(
                             sourceId = carrelCastSourceId,
                             sourceLabel = ccLabel,
                             title = b.title,
                             author = b.author,
-                            asin = extractAsinFromCarrelCastId(b.id),
-                            isbn = extractIsbnFromCarrelCastId(b.id),
-                            calibreUuid = BookIdentity.normalizeCalibreUuid(b.id),
+                            asin = ccAsin ?: link?.cwaAsin?.ifBlank { null },
+                            isbn = ccIsbn ?: link?.cwaIsbn?.ifBlank { null },
+                            calibreUuid = ccUuid ?: link?.cwaBookId?.takeIf { it.startsWith("urn:uuid:", ignoreCase = true) },
                         )
                     )
+                    if (link != null && cwaConfigured) {
+                        refs.add(
+                            StoreSourceBookRef(
+                                sourceId = carrelCastSourceId,
+                                sourceLabel = ccLabel,
+                                title = link.cwaTitle,
+                                author = link.cwaAuthor,
+                                asin = link.cwaAsin.ifBlank { null },
+                                isbn = link.cwaIsbn.ifBlank { null },
+                                calibreUuid = link.cwaBookId.takeIf { it.startsWith("urn:uuid:", ignoreCase = true) },
+                            )
+                        )
+                        refs.add(
+                            StoreSourceBookRef(
+                                sourceId = CWA_SOURCE_ID,
+                                sourceLabel = CWA_SOURCE_LABEL,
+                                title = b.title,
+                                author = b.author,
+                                asin = ccAsin ?: link.cwaAsin.ifBlank { null },
+                                isbn = ccIsbn ?: link.cwaIsbn.ifBlank { null },
+                                calibreUuid = link.cwaBookId.takeIf { it.startsWith("urn:uuid:", ignoreCase = true) },
+                            )
+                        )
+                    }
                 }
             }
 
             return if (refs.isEmpty()) EMPTY else CrossSourceBookIndex(refs)
+        }
+
+        /**
+         * Finds the best matching CWA [Book] for a non-CWA entry using the same
+         * identifier and normalized title/author rules as [CrossSourceBookIndex].
+         */
+        fun findCwaMatch(
+            cwaBooks: List<Book>,
+            title: String,
+            author: String = "",
+            asin: String? = null,
+            isbn: String? = null,
+            calibreUuid: String? = null,
+        ): Book? {
+            if (cwaBooks.isEmpty()) return null
+            val targetAsin = extractAsin(asin)
+            val targetIsbn = extractIsbn(isbn)
+            val targetUuid = BookIdentity.normalizeCalibreUuid(calibreUuid)
+
+            if (targetAsin != null || targetIsbn != null || targetUuid != null) {
+                for (b in cwaBooks) {
+                    if (targetAsin != null && extractAsin(b.asin) == targetAsin) return b
+                    if (targetIsbn != null && extractIsbn(b.isbn) == targetIsbn) return b
+                    if (targetUuid != null && BookIdentity.normalizeCalibreUuid(b.id) == targetUuid) return b
+                }
+            }
+
+            val normTitle = normalizeTitle(title)
+            if (normTitle.isEmpty()) return null
+            val normAuthor = normalizeAuthor(author)
+
+            if (normAuthor.isNotEmpty()) {
+                for (b in cwaBooks) {
+                    if (normalizeTitle(b.title) == normTitle && normalizeAuthor(b.author) == normAuthor) {
+                        return b
+                    }
+                }
+                if (normTitle.length >= MIN_TITLE_ONLY_LENGTH) {
+                    for (b in cwaBooks) {
+                        if (normalizeTitle(b.title) == normTitle && normalizeAuthor(b.author).isEmpty()) {
+                            return b
+                        }
+                    }
+                }
+            } else if (normTitle.length >= MIN_TITLE_ONLY_LENGTH) {
+                for (b in cwaBooks) {
+                    if (normalizeTitle(b.title) == normTitle) return b
+                }
+            }
+            return null
+        }
+
+        /** Resolves the effective [SourceBookLink] for a CarrelCast book: manual link first, else auto-match. */
+        fun resolveCwaLink(
+            sourceId: String,
+            book: CarrelCastCatalogBook,
+            manualLinks: Map<String, SourceBookLink>,
+            cwaBooks: List<Book>,
+        ): SourceBookLink? {
+            manualLinks[SourceBookLink.keyOf(sourceId, book.id)]?.let { return it }
+            val matched = findCwaMatch(
+                cwaBooks = cwaBooks,
+                title = book.title,
+                author = book.author,
+                asin = extractAsinFromCarrelCastId(book.id),
+                isbn = extractIsbnFromCarrelCastId(book.id),
+                calibreUuid = BookIdentity.normalizeCalibreUuid(book.id),
+            ) ?: return null
+            return SourceBookLink.fromCwaBook(
+                sourceId = sourceId,
+                sourceBookId = book.id,
+                cwaBook = matched,
+                autoMatched = true,
+            )
+        }
+
+        /** Resolves the effective [SourceBookLink] for an external Store [Book]: manual link first, else auto-match. */
+        fun resolveCwaLink(
+            sourceId: String,
+            book: Book,
+            manualLinks: Map<String, SourceBookLink>,
+            cwaBooks: List<Book>,
+        ): SourceBookLink? {
+            manualLinks[SourceBookLink.keyOf(sourceId, book.id)]?.let { return it }
+            val matched = findCwaMatch(
+                cwaBooks = cwaBooks,
+                title = book.title,
+                author = book.author,
+                asin = book.asin.ifBlank { null },
+                isbn = book.isbn.ifBlank { null },
+                calibreUuid = book.id.takeIf { it.startsWith("urn:uuid:", ignoreCase = true) },
+            ) ?: return null
+            return SourceBookLink.fromCwaBook(
+                sourceId = sourceId,
+                sourceBookId = book.id,
+                cwaBook = matched,
+                autoMatched = true,
+            )
         }
 
         private fun stripDiacritics(input: String): String {

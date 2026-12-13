@@ -412,40 +412,48 @@ fun AppScaffold(vm: MainViewModel) {
             val carrelCastSourceLabel = carrelCastSource?.name?.ifBlank {
                 CrossSourceBookIndex.DEFAULT_CARRELCAST_LABEL
             } ?: CrossSourceBookIndex.DEFAULT_CARRELCAST_LABEL
-            val crossSourceIndex = remember(
+            val cwaBooksForLinks = remember(
                 effectiveTab,
                 state.config.serverConfigured,
                 state.cwaCatalogBooks,
                 state.rows,
                 state.library,
+            ) {
+                if (effectiveTab != AppTab.STORE || !state.config.serverConfigured) {
+                    emptyList()
+                } else {
+                    buildList {
+                        addAll(state.cwaCatalogBooks)
+                        addAll(state.rows.map { it.book })
+                        for (row in state.library) {
+                            if (!row.book.isNonCwaSource) add(row.book)
+                        }
+                    }
+                }
+            }
+            val crossSourceIndex = remember(
+                effectiveTab,
+                state.config.serverConfigured,
+                cwaBooksForLinks,
                 state.externalSourceBooksCache,
                 state.remote.catalogBooks,
                 state.bookSources,
+                state.sourceBookLinks,
                 carrelCastSourceId,
                 carrelCastSourceLabel,
             ) {
                 if (effectiveTab != AppTab.STORE) {
                     CrossSourceBookIndex.EMPTY
                 } else {
-                    val cwaBooks = if (state.config.serverConfigured) {
-                        buildList {
-                            addAll(state.cwaCatalogBooks)
-                            addAll(state.rows.map { it.book })
-                            for (row in state.library) {
-                                if (!row.book.isNonCwaSource) add(row.book)
-                            }
-                        }
-                    } else {
-                        emptyList()
-                    }
                     CrossSourceBookIndex.fromStoreState(
                         cwaConfigured = state.config.serverConfigured,
-                        cwaBooks = cwaBooks,
+                        cwaBooks = cwaBooksForLinks,
                         externalSourceBooksCache = state.externalSourceBooksCache,
                         bookSources = state.bookSources,
                         carrelCastBooks = state.remote.catalogBooks,
                         carrelCastSourceId = carrelCastSourceId,
                         carrelCastSourceLabel = carrelCastSourceLabel,
+                        sourceBookLinks = state.sourceBookLinks,
                     )
                 }
             }
@@ -455,7 +463,24 @@ fun AppScaffold(vm: MainViewModel) {
                 CarrelCastStorePane(
                     vm = vm,
                     state = state,
+                    sourceId = activeCc.id,
+                    cwaLinkFor = { book ->
+                        CrossSourceBookIndex.resolveCwaLink(
+                            sourceId = activeCc.id,
+                            book = book,
+                            manualLinks = state.sourceBookLinks,
+                            cwaBooks = cwaBooksForLinks,
+                        )
+                    },
                     otherSourcesFor = { book -> crossSourceIndex.otherSourcesFor(activeCc.id, book) },
+                    onLinkToCwa = { book ->
+                        vm.openSourceLinkPicker(
+                            sourceId = activeCc.id,
+                            sourceBookId = book.id,
+                            title = book.title,
+                            author = book.author,
+                        )
+                    },
                     onOpenCarrelCastAdmin = {
                         vm.selectCarrelCastSource(activeCc.id)
                         showCarrelCastAdmin = true
@@ -475,8 +500,27 @@ fun AppScaffold(vm: MainViewModel) {
                 ExternalStorePane(
                     state = state,
                     cachedFilenames = cachedNames,
+                    cwaLinkFor = { book ->
+                        CrossSourceBookIndex.resolveCwaLink(
+                            sourceId = state.activeStoreSourceId,
+                            book = book,
+                            manualLinks = state.sourceBookLinks,
+                            cwaBooks = cwaBooksForLinks,
+                        )
+                    },
                     otherSourcesFor = { book ->
                         crossSourceIndex.otherSourcesFor(state.activeStoreSourceId, book)
+                    },
+                    loadCover = { cwaCoverUrl, sourceCoverUrl ->
+                        vm.loadAugmentedCover(cwaCoverUrl, sourceCoverUrl, useCarrelCastClient = false)
+                    },
+                    onLinkToCwa = { book ->
+                        vm.openSourceLinkPicker(
+                            sourceId = state.activeStoreSourceId,
+                            sourceBookId = book.id,
+                            title = book.title,
+                            author = book.author,
+                        )
                     },
                     onSearch = { vm.searchExternalSource(it) },
                     onNavigate = { href -> vm.browseExternalSource(href, pushBreadcrumb = true) },
@@ -806,6 +850,19 @@ fun AppScaffold(vm: MainViewModel) {
             onSearch = { vm.searchLinkPicker() },
             onPick = { vm.linkToCalibre(p.filename, it) },
             onDismiss = { vm.dismissLinkPicker() },
+        )
+    }
+
+    state.sourceLinkPicker?.let { p ->
+        SourceLinkPickerDialog(
+            picker = p,
+            onQuery = { vm.setSourceLinkQuery(it) },
+            onSearch = { vm.searchSourceLinkPicker() },
+            onPick = { vm.linkSourceBookToCwa(p.sourceId, p.sourceBookId, it) },
+            onUnlink = if (p.currentLinkedTitle != null) {
+                { vm.unlinkSourceBookFromCwa(p.sourceId, p.sourceBookId) }
+            } else null,
+            onDismiss = { vm.dismissSourceLinkPicker() },
         )
     }
 
@@ -2328,6 +2385,92 @@ private fun LinkPickerDialog(
             }
         },
         confirmButton = { },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } },
+    )
+}
+
+/**
+ * Local app-side "Link to Calibre metadata" picker for CarrelCast and other Store sources.
+ * Stores CWA metadata and cover reference locally without modifying CWA or the source.
+ */
+@Composable
+private fun SourceLinkPickerDialog(
+    picker: dev.bluecarrel.app.SourceLinkPicker,
+    onQuery: (String) -> Unit,
+    onSearch: () -> Unit,
+    onPick: (Book) -> Unit,
+    onUnlink: (() -> Unit)?,
+    onDismiss: () -> Unit,
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Link to Calibre metadata") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    "Uses Calibre's cover art, series, and metadata locally for \"${picker.title}\".",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                picker.currentLinkedTitle?.let { linked ->
+                    Text(
+                        "Currently linked to: $linked",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.primary,
+                    )
+                }
+                OutlinedTextField(
+                    value = picker.query,
+                    onValueChange = onQuery,
+                    label = { Text("Search Calibre") },
+                    singleLine = true,
+                    trailingIcon = {
+                        IconButton(onClick = onSearch) { Icon(Icons.Filled.Search, contentDescription = "Search") }
+                    },
+                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                    keyboardActions = KeyboardActions(onSearch = { onSearch() }),
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                if (picker.searching) LinearProgressIndicator(Modifier.fillMaxWidth())
+                picker.note?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
+                Column(Modifier.heightIn(max = 320.dp).verticalScroll(rememberScrollState())) {
+                    picker.results.forEach { b ->
+                        Column(
+                            Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(8.dp))
+                                .clickable { onPick(b) }
+                                .padding(horizontal = 8.dp, vertical = 10.dp),
+                        ) {
+                            Text(
+                                b.title,
+                                style = MaterialTheme.typography.bodyLarge,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            val sub = listOfNotNull(
+                                b.author.takeIf { it.isNotBlank() },
+                                b.seriesLabel.takeIf { it.isNotBlank() },
+                            ).joinToString(" · ")
+                            if (sub.isNotBlank()) {
+                                Text(
+                                    sub,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            if (onUnlink != null) {
+                TextButton(onClick = onUnlink) { Text("Unlink") }
+            }
+        },
         dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } },
     )
 }

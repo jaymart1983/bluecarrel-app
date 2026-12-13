@@ -1,9 +1,13 @@
 package dev.bluecarrel.app.ui
 
 import android.content.Intent
+import android.graphics.Bitmap
 import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
@@ -15,6 +19,10 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
@@ -96,11 +104,15 @@ fun StoreSourceBar(
  * Store view for non-CWA sources (Generic OPDS 1.2/2.0, Dropbox, OneDrive,
  * Google Drive, SAF local folders, and Kobo).
  */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun ExternalStorePane(
     state: UiState,
     cachedFilenames: Set<String>,
+    cwaLinkFor: (Book) -> SourceBookLink? = { null },
     otherSourcesFor: (Book) -> List<String> = { emptyList() },
+    loadCover: suspend (String?, String?) -> Bitmap? = { _, _ -> null },
+    onLinkToCwa: (Book) -> Unit = {},
     onSearch: (String) -> Unit,
     onNavigate: (String) -> Unit,
     onNavigateBack: () -> Unit,
@@ -231,15 +243,66 @@ fun ExternalStorePane(
                     val unsupportedDrm = book.drmLabel.startsWith("Kobo DRM") || book.drmLabel.startsWith("Adobe DRM")
                     val isBuyOnly = book.downloadUrl == null && !book.buyUrl.isNullOrBlank()
                     val alsoInSources = otherSourcesFor(book)
+                    val augmented = SourceBookLinkStore.augmentExternalBook(book, cwaLinkFor(book))
+                    val cover by produceState<Bitmap?>(
+                        initialValue = null,
+                        key1 = augmented.cwaCoverUrl,
+                        key2 = augmented.sourceCoverUrl,
+                    ) {
+                        value = if (!augmented.cwaCoverUrl.isNullOrBlank() || !augmented.sourceCoverUrl.isNullOrBlank()) {
+                            loadCover(augmented.cwaCoverUrl, augmented.sourceCoverUrl)
+                        } else {
+                            null
+                        }
+                    }
                     ListItem(
-                        headlineContent = { Text(book.title, fontWeight = FontWeight.Medium) },
+                        leadingContent = {
+                            Box(
+                                modifier = Modifier
+                                    .size(width = 42.dp, height = 62.dp)
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .background(Color(0xFFF3F1EA))
+                                    .border(1.dp, MaterialTheme.colorScheme.outlineVariant, RoundedCornerShape(6.dp)),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                if (cover != null) {
+                                    Image(
+                                        bitmap = cover!!.asImageBitmap(),
+                                        contentDescription = augmented.title,
+                                        contentScale = ContentScale.Crop,
+                                        modifier = Modifier.fillMaxSize(),
+                                    )
+                                } else {
+                                    Text(
+                                        augmented.title.take(2).uppercase(),
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = Color.DarkGray,
+                                    )
+                                }
+                            }
+                        },
+                        headlineContent = {
+                            Text(
+                                augmented.title,
+                                fontWeight = FontWeight.Medium,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        },
                         supportingContent = {
                             Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                                Text(book.author, style = MaterialTheme.typography.bodySmall)
+                                if (augmented.author.isNotBlank()) {
+                                    Text(
+                                        augmented.author,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
                                 val metaLine = buildList {
-                                    if (book.seriesLabel.isNotBlank()) add(book.seriesLabel)
-                                    if (book.asin.isNotBlank()) add("ASIN ${book.asin}")
-                                    else if (book.isbn.isNotBlank()) add("ISBN ${book.isbn}")
+                                    if (augmented.seriesLabel.isNotBlank()) add(augmented.seriesLabel)
+                                    if (augmented.asin.isNotBlank()) add("ASIN ${augmented.asin}")
+                                    else if (augmented.isbn.isNotBlank()) add("ISBN ${augmented.isbn}")
                                     if (book.priceLabel.isNotBlank() && isBuyOnly) add(book.priceLabel)
                                     if (book.drmLabel.isNotBlank()) add(book.drmLabel)
                                 }.joinToString(" · ")
@@ -251,11 +314,45 @@ fun ExternalStorePane(
                                         else MaterialTheme.colorScheme.primary,
                                     )
                                 }
-                                if (alsoInSources.isNotEmpty()) {
-                                    CrossSourceBadge(
-                                        sources = alsoInSources,
+                                if (alsoInSources.isNotEmpty() || state.config.serverConfigured) {
+                                    FlowRow(
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                        verticalArrangement = Arrangement.spacedBy(4.dp),
                                         modifier = Modifier.padding(top = 2.dp),
-                                    )
+                                    ) {
+                                        if (alsoInSources.isNotEmpty()) {
+                                            CrossSourceBadge(sources = alsoInSources)
+                                        }
+                                        if (state.config.serverConfigured) {
+                                            Surface(
+                                                shape = RoundedCornerShape(4.dp),
+                                                color = if (augmented.isManuallyLinked) {
+                                                    MaterialTheme.colorScheme.primaryContainer
+                                                } else {
+                                                    MaterialTheme.colorScheme.surfaceVariant
+                                                },
+                                                modifier = Modifier
+                                                    .clip(RoundedCornerShape(4.dp))
+                                                    .clickable { onLinkToCwa(book) },
+                                            ) {
+                                                Text(
+                                                    text = when {
+                                                        augmented.isManuallyLinked -> "CWA Linked"
+                                                        augmented.isCwaAugmented -> "CWA Matched"
+                                                        else -> "+ Link CWA"
+                                                    },
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = if (augmented.isManuallyLinked) {
+                                                        MaterialTheme.colorScheme.onPrimaryContainer
+                                                    } else {
+                                                        MaterialTheme.colorScheme.onSurfaceVariant
+                                                    },
+                                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp),
+                                                    maxLines = 1,
+                                                )
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         },
