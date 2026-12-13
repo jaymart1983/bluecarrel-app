@@ -8,6 +8,7 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.content.res.Configuration
 import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.hardware.usb.UsbManager
 import android.net.Uri
 import android.provider.OpenableColumns
@@ -972,6 +973,9 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             val gate = ProgressGate()
             showTransfer(TransferProgress(label, 0, bceFile.length(), owner = OWNER_REMOTE_BCE))
             return try {
+                // Best-effort cover art + metadata sidecar (/.crosspoint/bookmeta/<name>.bmp)
+                // so the reader's Home shelf and Library show the book's cover image.
+                sendBceBookMetadata(job, bceFile, remoteFilename)
                 traced<BleClient.UploadResult>("bce ${job.title.take(24)}", bytes = { it.bytes }) {
                     ble.upload(
                         file = bceFile,
@@ -4406,6 +4410,63 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             tags = book.tags,
         )
         // req 0: this is not an answer to anything the reader asked for.
+        val blob = CatalogContainer.detail(0, safeId, item, 1024)
+        runCatching {
+            traced<BleClient.UploadResult>("book_meta", bytes = { it.bytes }) {
+                ble.uploadBytes(data = blob, kind = "book_meta")
+            }
+        }
+    }
+
+    /**
+     * Best-effort BLE `book_meta` upload for CarrelCast `.bce` page-books so the reader's
+     * Home shelf and Library list show the book's cover image, title, and author.
+     */
+    private suspend fun sendBceBookMetadata(
+        job: RemoteCachedJobState,
+        bceFile: File,
+        remoteFilename: String,
+    ) {
+        val kinds = _state.value.device?.uploadKinds.orEmpty()
+        if (kinds.isNotEmpty() && "book_meta" !in kinds) return
+
+        val catalogMatch = _state.value.remote.catalogBooks.firstOrNull { it.jobId == job.jobId }
+            ?: _state.value.remote.catalogBooks.firstOrNull {
+                it.title.equals(job.title, ignoreCase = true)
+            }
+        val coverBitmap = runCatching {
+            val coverUrl = catalogMatch?.coverUrl?.trim()?.takeIf { it.isNotEmpty() }
+            if (coverUrl != null) {
+                remoteClientOrNull()?.fetchCoverBitmap(coverUrl)
+            } else {
+                null
+            } ?: remotePageCache.thumbnailFile(job.jobId)?.let { thumbFile ->
+                withContext(Dispatchers.IO) {
+                    BitmapFactory.decodeFile(thumbFile.absolutePath)
+                }
+            }
+        }.getOrNull()
+
+        val thumbBytes = coverBitmap?.let { bmp ->
+            runCatching {
+                withContext(Dispatchers.Default) {
+                    DeviceThumb.render(bmp, DeviceThumb.ROW_WIDTH, DeviceThumb.ROW_HEIGHT)
+                }
+            }.getOrNull()
+        }
+
+        val safeId = CatalogContainer.sanitizeId(catalogMatch?.id ?: job.jobId, fallback = remoteFilename)
+        val item = CatalogContainer.Item(
+            calibreUuid = "",
+            id = safeId,
+            title = catalogMatch?.title?.takeIf { it.isNotBlank() } ?: job.title,
+            author = catalogMatch?.author.orEmpty(),
+            description = "",
+            filename = remoteFilename,
+            format = "BCE",
+            size = bceFile.length(),
+            thumbnail = thumbBytes,
+        )
         val blob = CatalogContainer.detail(0, safeId, item, 1024)
         runCatching {
             traced<BleClient.UploadResult>("book_meta", bytes = { it.bytes }) {
