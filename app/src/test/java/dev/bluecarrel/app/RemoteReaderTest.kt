@@ -34,12 +34,12 @@ class RemoteReaderTest {
     @Test
     fun urlGuard_allowsHttpsAndTailscaleLanHttp_withoutWeakeningCalibreHttps() {
         // Calibre HTTPS guard remains strict.
-        assertFalse(HttpGuard.isHttps("http://unraid.falcon-neon.ts.net:8780"))
+        assertFalse(HttpGuard.isHttps("http://reader-bridge.example.ts.net:8780"))
         assertTrue(HttpGuard.isHttps("https://calibre.example.com"))
 
         // Remote Reader accepts https:// plus Tailscale and private LAN http://.
         assertTrue(HttpGuard.isRemoteReaderUrl("https://bridge.example.com"))
-        assertTrue(HttpGuard.isRemoteReaderUrl("http://unraid.falcon-neon.ts.net:8780"))
+        assertTrue(HttpGuard.isRemoteReaderUrl("http://reader-bridge.example.ts.net:8780"))
         assertTrue(HttpGuard.isRemoteReaderUrl("http://ereader.local:8780"))
         assertTrue(HttpGuard.isRemoteReaderUrl("http://192.168.1.50:8780"))
         assertTrue(HttpGuard.isRemoteReaderUrl("http://10.0.0.12:8780"))
@@ -50,12 +50,12 @@ class RemoteReaderTest {
         // Public plain-http URLs are rejected.
         assertFalse(HttpGuard.isRemoteReaderUrl("http://example.com:8780"))
         assertFalse(HttpGuard.isRemoteReaderUrl("http://8.8.8.8:8780"))
-        assertFalse(HttpGuard.isRemoteReaderUrl("ftp://unraid.falcon-neon.ts.net"))
+        assertFalse(HttpGuard.isRemoteReaderUrl("ftp://reader-bridge.example.ts.net"))
 
         // Config validation surfaces the right message for each field.
-        assertNull(Config(remoteReaderUrl = "http://unraid.falcon-neon.ts.net:8780").urlProblem)
+        assertNull(Config(remoteReaderUrl = "http://reader-bridge.example.ts.net:8780").urlProblem)
         assertEquals(REMOTE_URL_REQUIRED, Config(remoteReaderUrl = "http://public.example.com:8780").urlProblem)
-        assertEquals(HTTPS_REQUIRED, Config(serverUrl = "http://unraid.falcon-neon.ts.net:8083").urlProblem)
+        assertEquals(HTTPS_REQUIRED, Config(serverUrl = "http://reader-bridge.example.ts.net:8083").urlProblem)
     }
 
     @Test
@@ -157,14 +157,14 @@ class RemoteReaderTest {
     @Test
     fun protocol_streamUrlAndInputJsonSerialization() {
         val ws = RemoteReaderProtocol.buildStreamUrl(
-            baseUrl = "http://unraid.falcon-neon.ts.net:8780/",
+            baseUrl = "http://reader-bridge.example.ts.net:8780/",
             token = "secret tok",
             format = "jpeg",
             quality = 75,
             fps = 4,
             preview1bit = true,
         )
-        assertTrue(ws.startsWith("ws://unraid.falcon-neon.ts.net:8780/api/stream?"))
+        assertTrue(ws.startsWith("ws://reader-bridge.example.ts.net:8780/api/stream?"))
         assertTrue("preview1bit=1" in ws)
         assertTrue("token=secret%20tok" in ws)
 
@@ -345,7 +345,7 @@ class RemoteReaderTest {
             id = "carrelcast-home",
             name = "Home CarrelCast",
             type = dev.bluecarrel.app.data.BookSourceType.CARRELCAST,
-            url = "http://unraid.falcon-neon.ts.net:8780",
+            url = "http://reader-bridge.example.ts.net:8780",
             auth = dev.bluecarrel.app.data.BookSourceAuth.BEARER,
             secret = "my-secret-token",
         )
@@ -354,7 +354,7 @@ class RemoteReaderTest {
         assertEquals(1, parsed.size)
         assertEquals(dev.bluecarrel.app.data.BookSourceType.CARRELCAST, parsed[0].type)
         assertEquals("Home CarrelCast", parsed[0].name)
-        assertEquals("http://unraid.falcon-neon.ts.net:8780", parsed[0].url)
+        assertEquals("http://reader-bridge.example.ts.net:8780", parsed[0].url)
         assertEquals(dev.bluecarrel.app.data.BookSourceAuth.BEARER, parsed[0].auth)
         assertEquals("my-secret-token", parsed[0].secret)
 
@@ -491,7 +491,7 @@ class RemoteReaderTest {
             id = "cc1",
             name = "Home CarrelCast",
             type = dev.bluecarrel.app.data.BookSourceType.CARRELCAST,
-            url = "http://unraid.falcon-neon.ts.net:8780",
+            url = "http://reader-bridge.example.ts.net:8780",
         )
         val multiSourceState = UiState(
             bookSources = listOf(opdsSrc, ccSrc),
@@ -505,7 +505,7 @@ class RemoteReaderTest {
 
         // Legacy Settings CarrelCast URL (without a BookSource entry) still surfaces in Store & More.
         val withLegacyUrl = UiState(
-            config = Config(remoteReaderUrl = "http://unraid.falcon-neon.ts.net:8780"),
+            config = Config(remoteReaderUrl = "http://reader-bridge.example.ts.net:8780"),
             activeStoreSourceId = UiState.LEGACY_CARRELCAST_SOURCE_ID,
         )
         assertEquals(1, withLegacyUrl.moreMenuSources.size)
